@@ -16,7 +16,6 @@
 Quantax is a research-oriented Python package for quantum many-body physics, with a focus on flexible and scalable neural quantum states (NQS). Apart from NQS, Quantax also includes several useful techniques in variational Monte Carlo (VMC):
 
 - Exact diagonalization and small-system benchmarks via [QuSpin](https://github.com/QuSpin/QuSpin)
-- Fermionic mean-field wavefunctions
 - Flexible (neural) wavefunction design via [Equinox](https://github.com/patrick-kidger/equinox)
 - Tensor networks via [quimb](https://github.com/jcmgray/quimb/tree/main) and [symmray](https://github.com/jcmgray/symmray) (to be implemented)
 

@@ -33,9 +33,10 @@ def test_distributed_and_replicated_arrays():
         assert isinstance(out, np.ndarray) and out.flags.c_contiguous
         np.testing.assert_array_equal(out, x)
 
-    # only jax arrays placed on the mesh count as sharded, not host or
-    # single-device arrays
-    assert is_sharded_array(dist[0]) and is_sharded_array(repl[0])
+    # only jax arrays spread over more than one device count as sharded, not
+    # host or single-device arrays
+    assert is_sharded_array(dist[0]) == (NDEV > 1)
+    assert is_sharded_array(repl[0]) == (NDEV > 1)
     assert not is_sharded_array(jax.device_put(x, jax.devices()[0]))
     assert not any(is_sharded_array(a) for a in (x, 5, [1, 2, 3]))
 

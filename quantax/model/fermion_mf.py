@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 from jax.typing import DTypeLike
-import equinox as eqx
 import lrux
 import fermix
 from ..global_defs import (
@@ -42,12 +41,10 @@ class MF_Internal(NamedTuple):
 
 
 def _check_dtype(
-    x: jax.Array | tuple[jax.Array, ...] | None,
+    x: jax.Array | None,
     dtype: DTypeLike | None,
     out_dtype: DTypeLike | None,
 ) -> tuple[DTypeLike, DTypeLike, bool, bool]:
-    if isinstance(x, tuple):
-        x = x[0]
     if dtype is None:
         dtype = get_default_dtype() if x is None else x.dtype
     if out_dtype is None:
@@ -273,269 +270,6 @@ class GeneralDet(RefModel):
             return psi
 
 
-class RestrictedDet(eqx.Module):
-    r"""
-    Restricted determinant wavefunction
-    :math:`\psi(n) = \mathrm{det}(n_\uparrow \star U) \mathrm{det}(n_\downarrow \star U)`.
-    Only works for spinful systems with equal number of spin-up and spin-down particles.
-    """
-
-    U: jax.Array
-    dtype: DTypeLike
-    out_dtype: DTypeLike
-    holomorphic: bool
-
-    def __init__(
-        self,
-        U: jax.Array | None = None,
-        dtype: DTypeLike | None = None,
-        out_dtype: DTypeLike | None = None,
-    ):
-        """
-        Initialize the RestrictedDet model.
-
-        :param U:
-            The orbital matrix. If None, it will be initialized as a Fermi sea.
-
-        :param dtype:
-            The data type for orbital parameters.
-
-        :param out_dtype:
-            The data type for computations and outputs. When dtype is real and out_dtype is complex,
-            U stores the real and imaginary parts using real numbers.
-        """
-        sites = get_sites()
-        if not sites.is_spinful:
-            raise ValueError("RestrictedDet only works for spinful systems.")
-
-        Nparticles = sites.Nparticles
-        if (not isinstance(Nparticles, tuple)) or Nparticles[0] != Nparticles[1]:
-            raise ValueError(
-                "RestrictedDet only works for equal number of spin-up and spin-down particles."
-                f"Got Nparticles={Nparticles}."
-            )
-        Nup = Nparticles[0]
-
-        self.dtype, self.out_dtype, self.holomorphic, real_to_cpl = _check_dtype(
-            U, dtype, out_dtype
-        )
-
-        if U is None:
-            U = _init_spinless_orbs(self.out_dtype)
-            U = U[:, :Nup]
-            U += jr.normal(get_subkeys(), U.shape, U.dtype) * jnp.std(U) * 0.1
-        else:
-            shape = (sites.Nsites, Nup)
-            if U.shape != shape:
-                raise ValueError(f"Expected U to have shape {shape}, but got {U.shape}")
-
-        if real_to_cpl:
-            U = jnp.stack([jnp.real(U), jnp.imag(U)], axis=0)
-        self.U = U.astype(self.dtype)
-
-    @property
-    def U_full(self) -> jax.Array:
-        """
-        Returns the full orbital matrix U.
-        """
-        return _to_comp_mat(self.U, self.out_dtype)
-
-    def __call__(self, s: jax.Array) -> LogArray:
-        """
-        Evaluate the wavefunction on given input configurations.
-        """
-        idx_up, idx_dn = fermion_idx(s, separate_spins=True)
-        U_full = self.U_full
-        sign_up, logabs_up = fermix.slogdet(U_full[idx_up, :])
-        sign_dn, logabs_dn = fermix.slogdet(U_full[idx_dn, :])
-        psi = LogArray(sign_up, logabs_up) * LogArray(sign_dn, logabs_dn)
-        return psi * fermion_inverse_sign(s)
-
-
-class UnrestrictedDet(eqx.Module):
-    r"""
-    Unrestricted determinant wavefunction
-    :math:`\psi(n) = \mathrm{det}(n_\uparrow \star U_\uparrow)
-    \mathrm{det}(n_\downarrow \star U_\downarrow)`.
-    Only works for spinful systems with specified number of spin-up and spin-down particles
-    """
-
-    U: tuple[jax.Array, jax.Array]
-    dtype: DTypeLike
-    out_dtype: DTypeLike
-    holomorphic: bool
-
-    def __init__(
-        self,
-        U: tuple[jax.Array, jax.Array] | None = None,
-        dtype: DTypeLike | None = None,
-        out_dtype: DTypeLike | None = None,
-    ):
-        """
-        Initialize the UnrestrictedDet model.
-
-        :param U:
-            A tuple ``(Uup, Udn)`` of the spin-up and spin-down orbital matrices.
-            If None, both are initialized as a Fermi sea.
-
-        :param dtype:
-            The data type for orbital parameters.
-
-        :param out_dtype:
-            The data type for computations and outputs. When dtype is real and out_dtype is complex,
-            U stores the real and imaginary parts using real numbers.
-        """
-        sites = get_sites()
-        if not sites.is_spinful:
-            raise ValueError("UnrestrictedDet only works for spinful systems.")
-
-        if not isinstance(sites.Nparticles, tuple):
-            raise ValueError(
-                "UnrestrictedDet requires specified spin-up and spin-down particle numbers."
-            )
-        Nup, Ndn = sites.Nparticles
-
-        self.dtype, self.out_dtype, self.holomorphic, real_to_cpl = _check_dtype(
-            U, dtype, out_dtype
-        )
-
-        shape_up = (sites.Nsites, Nup)
-        shape_dn = (sites.Nsites, Ndn)
-        if U is None:
-            U0 = _init_spinless_orbs(self.out_dtype)
-            Uup = U0[:, :Nup]
-            Udn = U0[:, :Ndn]
-            Uup += jr.normal(get_subkeys(), Uup.shape, Uup.dtype) * jnp.std(Uup) * 0.1
-            Udn += jr.normal(get_subkeys(), Udn.shape, Udn.dtype) * jnp.std(Udn) * 0.1
-        else:
-            Uup, Udn = U
-            if Uup.shape != shape_up:
-                raise ValueError(f"Expected Uup shape {shape_up}, but got {Uup.shape}")
-            if Udn.shape != shape_dn:
-                raise ValueError(f"Expected Udn shape {shape_dn}, but got {Udn.shape}")
-
-        if real_to_cpl:
-            Uup = jnp.stack([jnp.real(Uup), jnp.imag(Uup)], axis=0)
-            Udn = jnp.stack([jnp.real(Udn), jnp.imag(Udn)], axis=0)
-        Uup = Uup.astype(self.dtype)
-        Udn = Udn.astype(self.dtype)
-        self.U = (Uup, Udn)
-
-    @property
-    def U_full(self) -> tuple[jax.Array, jax.Array]:
-        """
-        Returns the full orbital matrix U.
-        """
-        Uup = _to_comp_mat(self.U[0], self.out_dtype)
-        Udn = _to_comp_mat(self.U[1], self.out_dtype)
-        return Uup, Udn
-
-    def __call__(self, s: jax.Array) -> LogArray:
-        """
-        Evaluate the wavefunction on given input configurations.
-        """
-        idx_up, idx_dn = fermion_idx(s, separate_spins=True)
-        Uup, Udn = self.U_full
-        sign_up, logabs_up = fermix.slogdet(Uup[idx_up, :])
-        sign_dn, logabs_dn = fermix.slogdet(Udn[idx_dn, :])
-        psi = LogArray(sign_up, logabs_up) * LogArray(sign_dn, logabs_dn)
-        return psi * fermion_inverse_sign(s)
-
-
-class MultiDet(eqx.Module):
-    r"""
-    Multi-determinant wavefunction
-    :math:`\psi(n) = \sum_i c_i \mathrm{det}(n \star U_i)`.
-    :math:`U_i` is the orbital matrix for the i-th determinant and :math:`c_i` is its coefficient.
-    """
-
-    ndets: int
-    U: jax.Array
-    coeffs: jax.Array
-    dtype: DTypeLike
-    out_dtype: DTypeLike
-    holomorphic: bool
-
-    def __init__(
-        self,
-        ndets: int = 4,
-        U: jax.Array | None = None,
-        coeffs: jax.Array | None = None,
-        dtype: DTypeLike | None = None,
-        out_dtype: DTypeLike | None = None,
-    ):
-        r"""
-        Initialize the MultiDet model.
-
-        :param ndets:
-            The number of determinants.
-
-        :param U:
-            The orbital matrices with shape (ndets, Nfmodes, Nparticles).
-            If None, it will be initialized as Fermi seas.
-
-        :param coeffs:
-            The coefficients of each determinant. If None, it will be initialized as uniform.
-
-        :param dtype:
-            The data type for orbital parameters and coefficients.
-
-        :param out_dtype:
-            The data type for computations and outputs. When dtype is real and out_dtype is complex,
-            U stores the real and imaginary parts using real numbers.
-        """
-        sites = get_sites()
-        if sites.Ntotal is None:
-            raise ValueError("Determinant should have a fixed amount of particles.")
-
-        self.ndets = ndets
-        self.dtype, self.out_dtype, self.holomorphic, real_to_cpl = _check_dtype(
-            U, dtype, out_dtype
-        )
-
-        shape = (ndets, sites.Nfmodes, sites.Ntotal)
-        if U is None:
-            U = _init_det_orbs(self.out_dtype)
-            U = jnp.tile(U, (ndets, 1, 1))
-            U += jr.normal(get_subkeys(), U.shape, U.dtype) * jnp.std(U) * 0.1
-        else:
-            if U.ndim == 2:
-                U = jnp.tile(U, (ndets, 1, 1))
-            if U.shape != shape:
-                raise ValueError(f"Expected U to have shape {shape}, but got {U.shape}")
-
-        if real_to_cpl:
-            U = jnp.stack([jnp.real(U), jnp.imag(U)], axis=0)
-        self.U = U.astype(self.dtype)
-
-        if coeffs is None:
-            coeffs = jnp.ones((ndets,), dtype=self.dtype) / ndets
-        self.coeffs = coeffs.astype(self.dtype)
-
-    @property
-    def U_full(self) -> jax.Array:
-        """
-        Returns the full orbital matrix U.
-        """
-        return _to_comp_mat(self.U, self.out_dtype)
-
-    def normalize(self) -> MultiDet:
-        """Return a new MultiDet instance with orthonormalized orbitals."""
-        U_full = self.U_full
-        Q, R = jnp.linalg.qr(U_full)
-        coeffs = self.coeffs * jnp.prod(jnp.diagonal(R, axis1=1, axis2=2), axis=1)
-        return MultiDet(self.ndets, Q, coeffs, self.dtype, self.out_dtype)
-
-    def __call__(self, s: jax.Array) -> LogArray:
-        """
-        Evaluate the wavefunction on given input configurations.
-        """
-        idx = fermion_idx(s)
-        sign, logabs = fermix.slogdet(self.U_full[:, idx, :])
-        psi = LogArray(sign, logabs)
-        return (psi * self.coeffs).sum() * fermion_inverse_sign(s)
-
-
 def _init_paired_orbs(out_dtype: DTypeLike, f: jax.Array | None = None) -> jax.Array:
     U1 = _init_spinless_orbs(out_dtype)
     if jnp.issubdtype(out_dtype, jnp.complexfloating):
@@ -548,12 +282,12 @@ def _init_paired_orbs(out_dtype: DTypeLike, f: jax.Array | None = None) -> jax.A
     return jnp.einsum("ia,a,ja->ij", U1, f, U2)
 
 
-def _init_pf_orbs(out_dtype: DTypeLike, npfs: int | None = None) -> jax.Array:
+def _init_pf_orbs(out_dtype: DTypeLike) -> jax.Array:
     """
-    Paired Fermi-sea antisymmetric matrix F of shape (Nfmodes, Nfmodes), or a stack of
-    ``npfs`` such matrices. For spinful systems F is built from paired orbitals in the
-    spin block-antisymmetric form plus small symmetry-breaking noise; for spinless
-    systems it is a random antisymmetric matrix.
+    Paired Fermi-sea antisymmetric matrix F of shape (Nfmodes, Nfmodes). For spinful
+    systems F is built from paired orbitals in the spin block-antisymmetric form plus
+    small symmetry-breaking noise; for spinless systems it is a random antisymmetric
+    matrix.
     """
     sites = get_sites()
     M = sites.Nfmodes
@@ -561,13 +295,10 @@ def _init_pf_orbs(out_dtype: DTypeLike, npfs: int | None = None) -> jax.Array:
         F = _init_paired_orbs(out_dtype)
         zeros = jnp.zeros_like(F)
         F = jnp.block([[zeros, F], [-F.T, zeros]])
-        if npfs is not None:
-            F = jnp.tile(F, (npfs, 1, 1))
         F += jr.normal(get_subkeys(), F.shape, F.dtype) * jnp.std(F) * 0.1
     else:
-        shape = (M, M) if npfs is None else (npfs, M, M)
-        F = jr.normal(get_subkeys(), shape, out_dtype)
-    return (F - F.mT) / 2
+        F = jr.normal(get_subkeys(), (M, M), out_dtype)
+    return (F - F.T) / 2
 
 
 def _get_pfaffian_indices(sublattice: Translation | None) -> NDArray[np.int32]:
@@ -976,195 +707,3 @@ class SingletPair(RefModel):
             ratio = lrux.det_lru(internal.inv, u, v, False)
             psi = internal.psi * (ratio * sign_up * sign_dn)
             return psi
-
-
-class MultiPf(eqx.Module):
-    r"""
-    Multi-Pfaffian wavefunction
-    :math:`\psi(n) = \sum_i \mathrm{pf}(n \star F_i \star n)`.
-    """
-
-    npfs: int
-    F: jax.Array
-    dtype: DTypeLike
-    out_dtype: DTypeLike
-    holomorphic: bool
-
-    def __init__(
-        self,
-        npfs: int = 4,
-        F: jax.Array | None = None,
-        dtype: DTypeLike | None = None,
-        out_dtype: DTypeLike | None = None,
-    ):
-        """
-        Initialize the MultiPf model.
-
-        :param npfs:
-            The number of Pfaffians.
-
-        :param F:
-            The antisymmetric matrices with shape (npfs, Nfmodes, Nfmodes).
-            If None, it will be initialized as paired Fermi sea orbitals.
-
-        :param dtype:
-            The data type for orbital parameters.
-
-        :param out_dtype:
-            The data type for computations and outputs. When dtype is real and out_dtype is complex,
-            F stores the real and imaginary parts using real numbers.
-        """
-        sites = get_sites()
-        self.npfs = npfs
-        self.dtype, self.out_dtype, self.holomorphic, real_to_cpl = _check_dtype(
-            F, dtype, out_dtype
-        )
-
-        shape = (npfs, sites.Nfmodes, sites.Nfmodes)
-        if F is None:
-            F = _init_pf_orbs(self.out_dtype, npfs)
-        else:
-            if F.shape != shape:
-                raise ValueError(f"Expected F to have shape {shape}, but got {F.shape}")
-
-        if real_to_cpl:
-            F = jnp.stack([jnp.real(F), jnp.imag(F)], axis=0)
-        self.F = F.astype(self.dtype)
-
-    @property
-    def F_full(self) -> jax.Array:
-        """
-        Returns the full antisymmetric matrices F of all pairing functions.
-        """
-        F = _to_comp_mat(self.F, self.out_dtype)
-        return (F - F.mT) / 2
-
-    def __call__(self, x: jax.Array) -> LogArray:
-        """
-        Evaluates the wavefunction at a given configuration.
-        """
-        idx = fermion_idx(x)
-        sign, logabs = fermix.slogpf(self.F_full[:, idx, :][:, :, idx])
-        return LogArray(sign, logabs).sum() * fermion_inverse_sign(x)
-
-
-class PartialPair(eqx.Module):
-    r"""
-    Partially paired wavefunction.
-    """
-
-    Nunpaired: int
-    U: jax.Array
-    J: jax.Array
-    dtype: DTypeLike
-    out_dtype: DTypeLike
-    holomorphic: bool
-
-    def __init__(
-        self,
-        Nunpaired: int,
-        U: jax.Array | None = None,
-        J: jax.Array | None = None,
-        dtype: DTypeLike | None = None,
-        out_dtype: DTypeLike | None = None,
-    ):
-        """
-        Initialize the PartialPair model.
-
-        :param Nunpaired:
-            The number of unpaired orbitals.
-
-        :param U:
-            The orbital matrix. If None, it will be initialized as a Fermi sea.
-
-        :param J:
-            The antisymmetric pairing matrix. If None, it will be initialized as
-            equal pairing of Fermi sea orbitals.
-
-        :param dtype:
-            The data type for orbital parameters.
-
-        :param out_dtype:
-            The data type for computations and outputs. When dtype is real and out_dtype is complex,
-            U stores the real and imaginary parts using real numbers.
-        """
-        sites = get_sites()
-        Nfmodes = sites.Nfmodes
-        if dtype is None and U is not None and J is not None:
-            # follow both U and J, so that neither of them is truncated
-            dtype = jnp.promote_types(U.dtype, J.dtype)
-        self.dtype, self.out_dtype, self.holomorphic, real_to_cpl = _check_dtype(
-            U if U is not None else J, dtype, out_dtype
-        )
-
-        if Nfmodes % 2 == 1 or Nunpaired % 2 == 1:
-            raise NotImplementedError
-
-        self.Nunpaired = Nunpaired
-
-        shapeU = (Nfmodes, Nfmodes)
-        if U is None:
-            U = _init_spinless_orbs(self.out_dtype)
-            if sites.is_spinful:
-                Uup = U
-                if jnp.issubdtype(self.out_dtype, jnp.complexfloating):
-                    Udn = Uup.conj()
-                else:
-                    Udn = Uup
-                Uup = jnp.concatenate([Uup, jnp.zeros_like(Uup)], axis=0)
-                Udn = jnp.concatenate([jnp.zeros_like(Udn), Udn], axis=0)
-                U = jnp.stack([Uup, Udn], axis=2).reshape(Nfmodes, Nfmodes)
-            U += jr.normal(get_subkeys(), U.shape, U.dtype) * jnp.std(U) * 0.1
-        else:
-            if U.shape != shapeU:
-                raise ValueError(
-                    f"Expected U to have shape {shapeU}, but got {U.shape}"
-                )
-
-        Nmodes = Nfmodes - Nunpaired
-        shapeJ = (Nmodes, Nmodes)
-        if J is None:
-            J = jnp.array([1, 0] * (Nmodes // 2), dtype=self.dtype)[:-1]
-            J = jnp.diag(J, k=1)
-            J = J - J.T
-        else:
-            if J.shape != shapeJ:
-                raise ValueError(
-                    f"Expected J to have shape {shapeJ}, but got {J.shape}"
-                )
-
-        if real_to_cpl:
-            U = jnp.stack([jnp.real(U), jnp.imag(U)], axis=0)
-        self.U = U.astype(self.dtype)
-        self.J = J.astype(self.dtype)
-
-    @property
-    def U_full(self) -> jax.Array:
-        """
-        Returns the full orbital matrix U.
-        """
-        return _to_comp_mat(self.U, self.out_dtype)
-
-    @property
-    def F_full(self) -> jax.Array:
-        """
-        Returns the full antisymmetric matrix F.
-        """
-        U = self.U_full[:, self.Nunpaired :]
-        J = (self.J - self.J.T) / 2
-        return U @ J @ U.T
-
-    def __call__(self, x: jax.Array) -> LogArray:
-        """
-        Evaluates the wavefunction at a given configuration.
-        """
-        idx = fermion_idx(x)
-        U_full = self.U_full
-        U = U_full[idx, : self.Nunpaired]
-        Up = U_full[idx, self.Nunpaired :]
-        J = (self.J - self.J.T) / 2
-        F = Up @ J @ Up.T
-        O = jnp.zeros((U.shape[1], U.shape[1]), dtype=U.dtype)
-        F_full = jnp.block([[F, U], [-U.T, O]])
-        sign, logabs = fermix.slogpf(F_full)
-        return LogArray(sign, logabs) * fermion_inverse_sign(x)

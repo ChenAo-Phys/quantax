@@ -25,13 +25,8 @@ Fermionic Mean-field
     :toctree:
 
     GeneralDet
-    RestrictedDet
-    UnrestrictedDet
-    MultiDet
     GeneralPf
     SingletPair
-    MultiPf
-    PartialPair
 
 
 Backflow

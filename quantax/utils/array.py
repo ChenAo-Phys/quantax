@@ -2,7 +2,6 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from jax.sharding import SingleDeviceSharding
 from jax.experimental.multihost_utils import (
     global_array_to_host_local_array,
     host_local_array_to_global_array,
@@ -22,7 +21,7 @@ def is_sharded_array(array: ArrayLike) -> bool:
     always considered not sharded.
     """
     if isinstance(array, jax.Array):
-        return not isinstance(array.sharding, SingleDeviceSharding)
+        return len(array.sharding.device_set) > 1
     else:
         return False
 
