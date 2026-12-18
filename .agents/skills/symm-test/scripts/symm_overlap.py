@@ -18,6 +18,8 @@ def get_overlap(state, samples, symm):
     Returns (overlap, error) arrays ordered as symm._perm; if
     symm.Z2_inversion != 0 (spin systems), the same permutations composed with
     s -> -s follow. Assumes the trivial sector (characters ignored).
+    An anti-unitary element A (symm.antiunitary, e.g. SpinInverse(conj=True)) gives
+    |<psi|A psi>|^2/<psi|psi>^2 instead, which doesn't depend on the phase of psi.
     samples.psi must be state(samples.spins); samples.r, if present, reweights
     samples not drawn from |psi|^2.
     """
@@ -26,9 +28,9 @@ def get_overlap(state, samples, symm):
     perm = jnp.asarray(symm._perm)  # (ngroup, Nmodes)
     ngroup = perm.shape[0]
 
-    # T^-1 is the group element whose permutation inverts perm[g]. Reuse its sign
-    # column and forward: under anti-periodic boundaries the fermion sign of T^-1
-    # comes from its own perm_sign row, not from perm_sign[g].
+    # T^-1 is built from the group element whose permutation inverts perm[g]. Reuse
+    # its sign column and forward: under anti-periodic boundaries the fermion sign
+    # of this element comes from its own perm_sign row, not from perm_sign[g].
     perm_np = np.asarray(symm._perm, dtype=np.int64)  # argsort returns int64
     lookup = {row.tobytes(): i for i, row in enumerate(perm_np)}
     try:
@@ -41,23 +43,49 @@ def get_overlap(state, samples, symm):
             raise NotImplementedError("particle-hole sign not implemented")
         # _permutation_sign is vmapped over group elements; vmap over samples
         sign_fn = jax.vmap(_permutation_sign, in_axes=(0, None, None))
-        sign_symm = sign_fn(spins, perm, symm._perm_sign)  # (nsamples, ngroup)
+        perm_sign = symm._perm_sign
+        sign_symm = sign_fn(spins, perm, perm_sign)  # (nsamples, ngroup)
+        # The paired element g' inverts the permutation of g, but not its boundary
+        # signs: U_g' U_g multiplies every occupied mode by a sign, e.g.
+        # T^L = (-1)^N for an anti-periodic boundary. This sign turns the estimator
+        # of U_g' into the one of U_g^-1.
+        closing = perm_sign[jnp.asarray(inv_idx)] * jnp.take_along_axis(
+            perm_sign, perm.astype(jnp.int32), axis=1
+        )  # (ngroup, Nmodes)
     else:
         sign_symm = jnp.ones((nsamples, ngroup))
+        closing = None
 
     r = 1.0 if samples.r is None else samples.r  # normalized to mean 1
     z2_flips = (1,) if symm.Z2_inversion == 0 else (1, -1)
+    conj = np.asarray(symm.antiunitary).reshape(len(z2_flips), ngroup)
 
     overlap = []
     error = []
-    for z2 in z2_flips:
+    for z2, conj_z2 in zip(z2_flips, conj):
         # sigma_T(s) psi(Ts) / psi(s), ratio formed before leaving LogArray
         xs = []
         for g in range(ngroup):
-            ratio = state(z2 * spins[:, perm[g]]) / samples.psi
+            psi_T = state(z2 * spins[:, perm[g]])
+            if conj_z2[g]:
+                psi_T = psi_T.conj()  # (A psi)(s) = sigma_T(s) conj(psi(Ts))
+            ratio = psi_T / samples.psi
             xs.append(sign_symm[:, g] * jnp.asarray(ratio))
         for g in range(ngroup):
+            if conj_z2[g]:
+                # |mean(x)|^2, with the delta method on (Re, Im) of the mean
+                xmean = jnp.mean(r * xs[g])
+                dx = r * (xs[g] - xmean)
+                cov = jnp.cov(jnp.stack([dx.real, dx.imag])) / nsamples
+                grad = 2 * jnp.stack([xmean.real, xmean.imag])
+                overlap.append(jnp.abs(xmean) ** 2)
+                error.append(jnp.sqrt(jnp.abs(grad @ cov @ grad)))
+                continue
             x, y = xs[g], xs[inv_idx[g]]
+            if closing is not None:
+                # per group element, to keep the memory at (nsamples, Nmodes)
+                sign = jnp.where(spins > 0, closing[g], 1)
+                y = jnp.prod(sign, axis=-1) * y
             xmean = jnp.mean(r * x)
             ymean = jnp.mean(r * y)
             # covariance matrix of the two sample means (same samples -> correlated),

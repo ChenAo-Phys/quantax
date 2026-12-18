@@ -152,7 +152,7 @@ def _sub_symmetrize(
     if trans_symm is None or sublattice is None:
         return x_sub[0]
 
-    eigval = _to_sub_term(trans_symm._character, sublattice) / trans_symm.nsymm
+    eigval = _to_sub_term(trans_symm.character, sublattice) / trans_symm.nsymm
 
     if trans_symm.is_fermion:
         perm = _to_sub_term(trans_symm._perm, sublattice)
@@ -273,7 +273,8 @@ class GeneralJastrow(RefModel):
         if trans_symm is not None and isinstance(net, Jastrow):
             # the scalar factor is shared by all translations, so W must be invariant
             index = _get_jastrow_index(net.sublattice)
-            if any((index[g][:, g] != index).any() for g in trans_symm._generator):
+            perm = np.asarray(trans_symm._perm)
+            if any((index[g][:, g] != index).any() for g in perm):
                 raise ValueError(
                     "A `Jastrow` factor symmetrized by `trans_symm` must be translation"
                     " invariant, e.g. `Jastrow(sublattice=TransND())`."

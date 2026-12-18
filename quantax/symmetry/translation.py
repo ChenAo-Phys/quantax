@@ -13,14 +13,27 @@ class Translation(Symmetry):
         vectors: Sequence[int] | NDArray[np.integer],
         sector: int | Sequence[int] = 0,
     ):
-        """
+        r"""
         Translation symmetry.
 
         :param vectors:
-            The translation vectors, in the unit of lattice basis vectors.
+            The translation vectors, in the unit of lattice basis vectors. They
+            should be independent, i.e. no translation is reached by two different
+            combinations of their steps: e.g. ``[[1, 1], [2, 0]]`` instead of
+            ``[[1, 1], [1, -1]]`` for the checkerboard sublattice of a square
+            lattice of even size.
 
         :param sector:
-            The symmetry sector.
+            The symmetry sector :math:`q` of each translation vector. A translation
+            :math:`T` of periodicity :math:`n` has the eigenvalue
+            :math:`e^{2 \pi i q / n}` in the sector :math:`q`.
+
+            A fermion translated around an axis with an anti-periodic boundary picks
+            up a sign, so that :math:`T^n = -1` for an odd number of fermions. The
+            eigenvalues are then :math:`e^{i \pi (2 q + 1) / n}`, which generally
+            require a complex default data type, also when the translation only
+            defines a sublattice. The number of fermions is taken from the fixed
+            ``Nparticles`` of the lattice, and assumed to be even without them.
         """
         lattice = get_lattice()
         vectors = np.asarray(vectors, dtype=np.int64).reshape(-1, lattice.ndim)
@@ -58,7 +71,9 @@ class Translation(Symmetry):
             generator_sign = np.concatenate([generator_sign, generator_sign], axis=1)
 
         self._vectors = vectors
-        super().__init__(generator, sector, generator_sign)
+        symm = Symmetry.from_generator(generator, sector, generator_sign)
+        super().__init__(symm._perm, symm._character, symm._perm_sign)
+        self._blocks = symm._blocks
 
     @property
     def vectors(self) -> np.ndarray:

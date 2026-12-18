@@ -124,6 +124,21 @@ def test_conv_symmetrize_matches_projection(boundary, make_symm, cpl, region):
     np.testing.assert_allclose(np.asarray(out), np.asarray(expected), atol=1e-6)
 
 
+def test_conv_symmetrize_apbc_odd_filling_needs_complex_dtype():
+    # An odd number of fermions with an anti-periodic boundary has complex sectors of
+    # the translations along that axis, which need a complex default dtype.
+    Grid([4, 2], [-1, 1], PARTICLE_TYPE.spinless_fermion, Nparticles=3)
+    with pytest.raises(ValueError, match="set_default_dtype"):
+        ConvSymmetrize()
+    with pytest.raises(ValueError, match="set_default_dtype"):
+        ConvSymmetrize(Translation([[1, 0]]))
+    # the translation along the periodic axis has real sectors
+    assert ConvSymmetrize(Translation([[0, 1]])).trans_step == (0, 1)
+    assert ConvSymmetrize(Identity()).trans_step is None
+    qtx.set_default_dtype(jnp.complex64)
+    assert ConvSymmetrize().trans_step == (1, 1)
+
+
 def test_conv_symmetrize_identity_is_passthrough():
     Grid([4, 2])
     x = np.arange(16, dtype=np.float32).reshape(2, 4, 2)

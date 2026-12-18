@@ -6,9 +6,10 @@ import pytest
 import quantax as qtx
 from quantax.sites import Chain
 from quantax.state import DenseState
-from quantax.symmetry import Identity, Translation
+from quantax.symmetry import Identity, Translation, SpinInverse
 from quantax.sampler import Sampler, ExactSampler, RandomSampler
 from quantax.utils import ints_to_array, LogArray
+from _dtype import use_dtype
 from _stats import skewed_dense_state, config_index, histogram
 
 NDEV = jax.device_count()
@@ -147,6 +148,14 @@ def test_exact_sampler_symm_argument_reweights_to_the_state():
         np.testing.assert_allclose(prob[orbit == o], prob[orbit == o][0], rtol=1e-5)
     p = psi_fn(configs) ** 2 / np.sum(psi_fn(configs) ** 2)
     _assert_reweighted(spins, samples.r, configs, p)
+
+
+def test_exact_sampler_rejects_antiunitary_symmetry():
+    # QuSpin has no anti-unitary symmetries, so there is no basis to sample from
+    use_dtype(jnp.complex64)
+    state, configs, psi = skewed_dense_state(3)
+    with pytest.raises(NotImplementedError):
+        ExactSampler(state, STAT_NS, symm=SpinInverse(conj=True)).sweep()
 
 
 def test_exact_sampler_prob_reflects_sampling_forward_pass():

@@ -1,8 +1,9 @@
 import pytest
 import numpy as np
 import jax.numpy as jnp
-from quantax.sites import Grid, Square, Triangular
+from quantax.sites import Sites, Grid, Square, Triangular
 import quantax.symmetry as sym
+from _dtype import use_dtype
 
 
 def _site_map(lattice, f):
@@ -66,7 +67,7 @@ def test_spininverse_spinful_fermion(eigval):
     # the generator swaps the two spin blocks of length Nsites
     N = s.Nsites
     expected = np.concatenate([np.arange(N, 2 * N), np.arange(N)])
-    assert np.array_equal(np.asarray(s._generator[0]), expected)
+    assert np.array_equal(np.asarray(s._perm), [np.arange(2 * N), expected])
     # the eigenvalue is the character of the swap
     assert np.array_equal(np.asarray(s.character), [1, eigval])
 
@@ -83,19 +84,59 @@ def test_spininverse_spinless_raises():
         sym.SpinInverse(1)
 
 
-# --- ParticleHole ---
-
-
-def test_particlehole_fermion():
-    # particle-hole is the Z2 inversion of a fermion system
-    Square(4, particle_type="spinless_fermion", Nparticles=8)
-    assert sym.ParticleHole(-1) is sym.Z2Inversion(-1)
-
-
-def test_particlehole_spin_raises():
+@pytest.mark.parametrize("eigval", [1, -1])
+def test_spininverse_conj_spin(eigval):
+    # The spin flip followed by the complex conjugation is the anti-unitary Z2
+    # inversion: only the flipped half of the group elements is conjugated.
+    use_dtype(jnp.complex64)
     Square(4)
-    with pytest.raises(ValueError):
-        sym.ParticleHole()
+    s = sym.SpinInverse(eigval, conj=True)
+    assert s.Z2_inversion == eigval and s.Z2_conj
+    assert s.nsymm == 2
+    assert np.array_equal(s.antiunitary, [False, True])
+    # cached, separately from the unitary spin flip
+    assert sym.SpinInverse(eigval, conj=True) is s
+    unitary = sym.SpinInverse(eigval)
+    assert unitary is not s and not unitary.Z2_conj
+    assert not unitary.antiunitary.any()
+
+
+@pytest.mark.parametrize("eigval", [1, -1])
+def test_spininverse_conj_spinful_fermion(eigval):
+    # For fermions the exchange of the spin blocks is a generator, whose odd power
+    # is conjugated.
+    use_dtype(jnp.complex64)
+    Grid([4, 2], particle_type="spinful_fermion", Nparticles=(2, 2))
+    s = sym.SpinInverse(eigval, conj=True)
+    assert s.Z2_inversion == 0 and not s.Z2_conj
+    assert np.array_equal(s.antiunitary, [False, True])
+    assert np.array_equal(np.asarray(s.character), [1, eigval])
+    unitary = sym.SpinInverse(eigval)
+    assert np.array_equal(np.asarray(s._perm), np.asarray(unitary._perm))
+    assert not unitary.antiunitary.any()
+
+
+@pytest.mark.parametrize("particle_type", ["spin", "spinful_fermion"])
+def test_spininverse_conj_real_dtype(particle_type):
+    # The default dtype doesn't fix the one of the wave function, e.g. a complex
+    # network for a real Hamiltonian, so the complex conjugation is kept in a real
+    # default dtype. It is trivial for a real wave function.
+    lattice = Grid([4, 2], particle_type=particle_type)
+    conj, unitary = sym.SpinInverse(conj=True), sym.SpinInverse()
+    assert np.array_equal(conj.antiunitary, [False, True])
+    assert not unitary.antiunitary.any()
+
+    spins = np.ones(lattice.Nmodes, dtype=np.int8)
+    spins[::3] = -1
+    spins = jnp.asarray(spins)
+    # psi(s) and psi of the inverted s
+    psi = np.array([1 + 2j, 0.5 - 1j], dtype=np.complex64)
+    expected = unitary.symmetrize(jnp.asarray([psi[0], psi[1].conj()]), spins)
+    assert np.isclose(conj.symmetrize(jnp.asarray(psi), spins), expected)
+    assert not np.isclose(unitary.symmetrize(jnp.asarray(psi), spins), expected)
+    out = conj.symmetrize(jnp.asarray(psi.real), spins)
+    assert out.dtype == jnp.float32
+    assert np.isclose(out, unitary.symmetrize(jnp.asarray(psi.real), spins))
 
 
 # --- Flip / Rotation / LinearTransform ---
@@ -126,6 +167,53 @@ def test_lineartransform_spinful_acts_on_both_spins():
     g = _site_map(lattice, lambda x, y: (3 - x, y))
     perm = np.asarray(sym.Flip()._perm)
     assert np.array_equal(perm[1], np.concatenate([g, g + 8]))
+
+
+def test_spatial_symmetries_conj():
+    # A transformation followed by the complex conjugation K: the odd powers of the
+    # generator are anti-unitary, with the permutations of the unitary symmetry.
+    use_dtype(jnp.complex64)
+    Square(4)
+    flip = sym.Flip(sector=1, conj=True)
+    assert np.array_equal(flip.antiunitary, [False, True])
+    assert np.array_equal(np.asarray(flip.character), [1, -1])
+    assert np.array_equal(np.asarray(flip._perm), np.asarray(sym.Flip()._perm))
+    assert not sym.Flip().antiunitary.any()
+
+    rot = sym.Rotation(np.pi / 2, sector=2, conj=True)
+    assert np.array_equal(rot.antiunitary, [False, True, False, True])
+    assert np.array_equal(np.asarray(rot.character), [1, -1, 1, -1])
+    assert np.array_equal(
+        np.asarray(rot._perm), np.asarray(sym.Rotation(np.pi / 2)._perm)
+    )
+    # an eigenstate of g K has the eigenvalue 1 of its square, so g K has 1 or -1
+    for sector in (1, 3):
+        with pytest.raises(ValueError, match="real character"):
+            sym.Rotation(np.pi / 2, sector=sector, conj=True)
+
+    # given characters keep the complex conjugation
+    character = jnp.array([2, -2])
+    lin = sym.LinearTransform(-np.eye(2), character=character, conj=True)
+    assert np.array_equal(lin.antiunitary, [False, True])
+    assert np.array_equal(np.asarray(lin.character), [2, -2])
+
+
+def test_spatial_symmetries_conj_real_dtype():
+    # the complex conjugation is kept in a real default dtype, as for `SpinInverse`
+    Square(4)
+    assert np.array_equal(sym.Flip(conj=True).antiunitary, [False, True])
+    rot = sym.Rotation(np.pi / 2, conj=True)
+    assert np.array_equal(rot.antiunitary, [False, True, False, True])
+
+
+def test_rotation_conj_odd_order_raises():
+    # (C3 K)^3 = K: the group of C3 K has 6 elements, with K alone
+    use_dtype(jnp.complex64)
+    Triangular(3)
+    assert sym.Rotation(2 * np.pi / 3).nsymm == 3
+    with pytest.raises(ValueError, match="even order"):
+        sym.Rotation(2 * np.pi / 3, conj=True)
+    assert sym.Rotation(np.pi / 3, conj=True).antiunitary.sum() == 3
 
 
 def test_rotation_axis_out_of_bound_raises():
@@ -232,3 +320,23 @@ def test_d6_e_rep_uses_center():
         sym.Rotation(np.pi / 3, center=center, character=character)._perm
     )
     assert np.array_equal(shifted, direct)
+
+
+# --- symmetries of sites without a lattice, and in a complex dtype ---
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.complex64])
+def test_inversions_of_sites_without_lattice(dtype):
+    # general sites have no boundary conditions
+    use_dtype(dtype)
+    Sites(4, particle_type="spinful_fermion", Nparticles=(2, 2))
+    assert sym.Z2Inversion().nsymm == 2
+    assert sym.SpinInverse().nsymm == 2
+
+
+def test_real_boundary_symmetries_in_complex_dtype():
+    # anti-periodic boundaries are real: nothing is rejected, whatever the dtype
+    use_dtype(jnp.complex64)
+    Grid([4, 4], -1, particle_type="spinful_fermion", Nparticles=(2, 2))
+    assert sym.C4v().nsymm == 8
+    assert sym.SpinInverse(-1).nsymm == 2

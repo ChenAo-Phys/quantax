@@ -56,8 +56,9 @@ def test_negative_translation_is_inverse():
     tn = Translation((-1, 0))
     assert tp.nsymm == tn.nsymm
 
-    gp = np.asarray(tp._generator[0])
-    gn = np.asarray(tn._generator[0])
+    # the elements are the powers [1, g, g^2, ...] of the generator g
+    gp = np.asarray(tp._perm[1])
+    gn = np.asarray(tn._perm[1])
     # the two generators are inverse permutations of each other
     assert np.array_equal(gp[gn], np.arange(gp.size))
     # and they span the same set of group permutations
@@ -81,12 +82,17 @@ def test_negative_translation_apbc_sign(extent, particle_type):
     block = np.repeat(np.arange(nblocks), lattice.Nsites) * lattice.Nsites
     t = Translation((1, 0))
     expected = np.tile(_translated_sites(lattice, (1, 0)), nblocks) + block
-    assert np.array_equal(np.asarray(t._generator[0]), expected)
+    # the elements are the powers [1, g, g^2, ...] of the generator g, with the
+    # sign of c_i^dag -> c_g(i)^dag stored on the site g(i)
+    g = np.asarray(t._perm[1])
+    assert np.array_equal(g, expected)
     # +1 moves the x = 3 column across the boundary, -1 moves the x = 0 column
-    assert np.array_equal(np.asarray(t._generator_sign[0]), np.where(x == 3, -1, 1))
-    sign = np.asarray(Translation((-1, 0))._generator_sign[0])
+    assert t._perm_sign.dtype == np.int8  # real boundaries keep integer signs
+    assert np.array_equal(np.asarray(t._perm_sign[1])[g], np.where(x == 3, -1, 1))
+    tn = Translation((-1, 0))
+    sign = np.asarray(tn._perm_sign[1])[np.asarray(tn._perm[1])]
     assert np.array_equal(sign, np.where(x == 0, -1, 1))
-    assert np.all(np.asarray(Translation((0, -1))._generator_sign[0]) == 1)
+    assert np.all(np.asarray(Translation((0, -1))._perm_sign) == 1)
 
 
 def test_negative_translation_momentum_mirror():
@@ -144,13 +150,14 @@ def test_sublattice_coord(lattice, vectors):
     # The coordinate along a sublattice vector has the period of its translation.
     # A coordinate system [channel, x', y'] needs the group to be the direct
     # product of its generators' cyclic groups, i.e. |G| = product of the periods.
-    period = np.array([_order(g) for g in np.asarray(t._generator)])
+    generator = [np.asarray(Translation(v)._perm[1]) for v in vectors]
+    period = np.array([_order(g) for g in generator])
     assert len({tuple(p) for p in np.asarray(t._perm).tolist()}) == np.prod(period)
     nchannel = lattice.Nsites // np.prod(period)
     assert len({tuple(c) for c in coord}) == lattice.Nsites
     assert np.all((coord[:, 1:] >= 0) & (coord[:, 1:] < period))
     assert set(coord[:, 0]) == set(range(nchannel))
-    for k, g in enumerate(np.asarray(t._generator)):
+    for k, g in enumerate(generator):
         step = np.zeros(lattice.ndim, dtype=int)
         step[k] = 1
         shifted = coord.copy()

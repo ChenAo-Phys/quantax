@@ -7,7 +7,7 @@ import equinox as eqx
 import pytest
 import quantax as qtx
 from quantax.sites import Chain
-from quantax.symmetry import Translation, Z2Inversion
+from quantax.symmetry import Translation, Z2Inversion, SpinInverse
 from quantax.state import Variational, VS_TYPE
 from quantax.nn import RefModel, prod_by_log
 from quantax.utils import array_extend, to_distributed_array
@@ -143,6 +143,8 @@ def _variational(kind, *, symm=None, max_parallel=None, log_output=True):
         symm = Translation((1,), sector=1)  # complex characters
     elif symm == "odd_z2":
         symm = Z2Inversion(-1)
+    elif symm == "antiunitary":
+        symm = Translation((1,)) @ SpinInverse(conj=True)
     return Variational(model, symm=symm, max_parallel=max_parallel)
 
 
@@ -326,6 +328,32 @@ def test_symmetry_sector_phase(x64):
     assert np.all(np.abs(psi) > 1e-2)
     np.testing.assert_allclose(np.asarray(vs(np.roll(SPINS, -1, axis=1))), 1j * psi)
     np.testing.assert_allclose(np.asarray(vs(-SPINS)), -psi)
+
+
+def test_antiunitary_symmetry_is_not_holomorphic(x64):
+    # The spin flip followed by the complex conjugation gives
+    # psi(s) = (1/2|G|) sum_g [f(T_g s) + conj(f(-T_g s))], an eigenstate with
+    # psi(-s) = conj(psi(s)). It depends on conj(theta), so a holomorphic model
+    # gives a non-holomorphic state, with the derivatives of both Re and Im theta.
+    vs = _variational("holomorphic", symm="antiunitary")
+    assert vs.model.holomorphic and vs.holomorphic is False
+    assert vs.vs_type == VS_TYPE.non_holomorphic
+
+    f = lambda s: _bare_psi(vs.model, s)
+    rolls = [np.roll(SPINS, k, axis=1) for k in range(4)]
+    expected = sum(f(s) + f(-s).conj() for s in rolls) / 8
+    psi = np.asarray(vs(SPINS))
+    # real where -s is a translation of s, complex elsewhere
+    assert np.abs(psi.imag).max() > 0.1
+    np.testing.assert_allclose(psi, expected, rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(vs(-SPINS)), psi.conj(), rtol=1e-12)
+
+    spins = np.concatenate([np.roll(SPINS, -d, axis=0) for d in range(NDEV)])
+    jac = np.asarray(vs.jacobian(_shard(spins)))
+    assert jac.shape == (spins.shape[0], 2 * vs.nparams)
+    fd = _fd_jacobian(vs, spins)
+    assert np.abs(fd.real).max() > 0.1 and np.abs(fd.imag).max() > 0.1
+    np.testing.assert_allclose(jac, fd, rtol=1e-6, atol=1e-8)
 
 
 # ====================================================================

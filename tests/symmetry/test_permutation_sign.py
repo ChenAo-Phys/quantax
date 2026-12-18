@@ -6,6 +6,7 @@ import quantax as qtx
 from quantax.sites import Grid
 from quantax.symmetry import TransND, Rotation, Flip, SpinInverse
 from quantax.symmetry.symmetry import _inversion_parity, _permutation_sign
+from _dtype import use_dtype
 
 
 def _bruteforce_inversion_parity(a: np.ndarray) -> int:
@@ -89,7 +90,9 @@ def _fermion_configs(Nmodes, Nsites, nup, ndn, nconf, seed):
 
 def test_permutation_sign_fixed_Nparticles():
     # Ntotal-known branch, exercised by anti-periodic translations, rotations,
-    # flips and spin inversion on a doped spinful-fermion lattice.
+    # flips and spin inversion on a doped spinful-fermion lattice. The odd number of
+    # fermions gives complex sectors of the anti-periodic translations.
+    use_dtype(jnp.complex64)
     Grid([4, 2], boundary=-1, particle_type="spinful_fermion", Nparticles=(3, 2))
     syms = [TransND(0), Rotation(np.pi, sector=0), Flip(sector=0), SpinInverse()]
     configs = _fermion_configs(16, 8, 3, 2, 12, seed=0)
