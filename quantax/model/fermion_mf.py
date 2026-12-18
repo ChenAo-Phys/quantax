@@ -34,6 +34,45 @@ def _standardize_sublattice(
         raise ValueError("Invalid sublattice type.")
 
 
+def _get_boundary_sign(sublattice: Translation | None) -> NDArray[np.int8] | None:
+    """
+    Boundary signs ``B[i, j] = prod_a b_a ** (x_i^a < x_j^a)`` of all pairs of
+    fermionic modes, with the boundary condition ``b_a`` and the cell coordinates
+    ``x^a`` of the axis ``a``. A translation maps the pairing c_i^† c_j^† to the one
+    of the translated sites times the boundary signs of both operators, so a pairing
+    matrix shared over a sublattice is ``B[i, j]`` times a function of the
+    displacement. None if all signs are 1, or without a sublattice.
+    """
+    sites = get_sites()
+    if sublattice is None or not isinstance(sites, Lattice):
+        return None
+    if not np.any(sites.boundary == -1):
+        return None
+    sign = np.ones((sites.Nsites, sites.Nsites), dtype=np.int8)
+    for x, b in zip(sites.xyz_from_index[:, 1:].T, sites.boundary):
+        if b == -1:
+            sign[x[:, None] < x[None, :]] *= -1
+    return sign
+
+
+def _apply_sign(F: jax.Array, sign: NDArray[np.int8] | None) -> jax.Array:
+    """Multiplies a pairing matrix by its boundary signs, which are their own inverse."""
+    if sign is None:
+        return F
+    return F * jnp.asarray(sign, dtype=F.dtype)
+
+
+def _fold_pairing(F: jax.Array, index: NDArray) -> jax.Array:
+    """
+    The parameters of a full pairing matrix shared over a sublattice: the entry of
+    the last pair of each parameter. A scatter sets the same values on CPU, but the
+    order of repeated indices is undefined on GPU.
+    """
+    index = index.ravel()
+    _, last = np.unique(index[::-1], return_index=True)
+    return F.reshape(-1)[index.size - 1 - last]
+
+
 class MF_Internal(NamedTuple):
     idx: jax.Array | tuple[jax.Array, jax.Array]
     inv: jax.Array | lrux.DetCarrier | lrux.PfCarrier
@@ -350,7 +389,11 @@ class GeneralPf(RefModel):
             The antisymmetric matrix. If None, it will be initialized as paired Fermi sea orbitals.
 
         :param sublattice:
-            The sublattice structure (not yet implemented).
+            The translations under which the state is invariant, given as a
+            `~quantax.symmetry.Translation` or a tuple of sublattice sizes along
+            each axis. The parameters are shared between the translated pairs of
+            modes, up to the boundary signs of an anti-periodic lattice. ``None``
+            leaves every matrix entry free.
 
         :param dtype:
             The data type for orbital parameters.
@@ -373,9 +416,8 @@ class GeneralPf(RefModel):
 
         self.sublattice = _standardize_sublattice(sublattice)
         index = _get_pfaffian_indices(self.sublattice)
-        nparams = np.max(index) + 1
-        F_flatten = jnp.zeros(nparams, dtype=F.dtype)
-        F_flatten = array_set(F_flatten, index, F)
+        F = _apply_sign(F, self._boundary_sign())
+        F_flatten = _fold_pairing(F, index)
 
         if real_to_cpl:
             F_flatten = jnp.stack([jnp.real(F_flatten), jnp.imag(F_flatten)], axis=0)
@@ -388,8 +430,16 @@ class GeneralPf(RefModel):
         """
         F = _to_comp_mat(self.F, self.out_dtype)
         index = _get_pfaffian_indices(self.sublattice)
-        F_full = F[index]
+        # before the antisymmetrization, as the boundary signs aren't symmetric
+        F_full = _apply_sign(F[index], self._boundary_sign())
         return (F_full - F_full.T) / 2
+
+    def _boundary_sign(self) -> NDArray[np.int8] | None:
+        """Boundary signs of all pairs of modes, the same for all pairs of spins."""
+        sign = _get_boundary_sign(self.sublattice)
+        if sign is not None and get_sites().is_spinful:
+            sign = np.tile(sign, (2, 2))
+        return sign
 
     def __call__(self, x: jax.Array) -> LogArray:
         """
@@ -529,7 +579,11 @@ class SingletPair(RefModel):
             The pairing matrix. If None, it will be initialized as paired Fermi sea orbitals.
 
         :param sublattice:
-            The sublattice structure.
+            The translations under which the state is invariant, given as a
+            `~quantax.symmetry.Translation` or a tuple of sublattice sizes along
+            each axis. The parameters are shared between the translated pairs of
+            sites, up to the boundary signs of an anti-periodic lattice. ``None``
+            leaves every matrix entry free.
 
         :param dtype:
             The data type for orbital parameters.
@@ -560,9 +614,8 @@ class SingletPair(RefModel):
 
         self.sublattice = _standardize_sublattice(sublattice)
         index = _get_singlet_indices(self.sublattice)
-        nparams = np.max(index) + 1
-        F_flatten = jnp.zeros(nparams, dtype=F.dtype)
-        F_flatten = array_set(F_flatten, index, F)
+        F = _apply_sign(F, _get_boundary_sign(self.sublattice))
+        F_flatten = _fold_pairing(F, index)
 
         if real_to_cpl:
             F_flatten = jnp.stack([jnp.real(F_flatten), jnp.imag(F_flatten)], axis=0)
@@ -575,8 +628,7 @@ class SingletPair(RefModel):
         """
         F = _to_comp_mat(self.F, self.out_dtype)
         index = _get_singlet_indices(self.sublattice)
-        F_full = F[index]
-        return F_full
+        return _apply_sign(F[index], _get_boundary_sign(self.sublattice))
 
     def __call__(self, s: jax.Array) -> LogArray:
         idx_up, idx_dn = fermion_idx(s, separate_spins=True)

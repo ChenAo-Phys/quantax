@@ -19,7 +19,14 @@ from quantax.sites import Chain, Sites
 from quantax.symmetry import Translation
 from quantax.global_defs import PARTICLE_TYPE
 from quantax.model import GeneralDet, GeneralPf, SingletPair
-from quantax.model.fermion_mf import _init_det_orbs, _init_paired_orbs
+from quantax.model.fermion_mf import (
+    _init_det_orbs,
+    _init_paired_orbs,
+    _get_pfaffian_indices,
+    _get_singlet_indices,
+    _get_boundary_sign,
+)
+from _dtype import use_dtype
 
 
 # --------------------------------------------------------------------------- #
@@ -257,6 +264,104 @@ def _assert_translation_invariant(F_full, L, shift_sites=2):
     assert not np.allclose(F_full[T1][:, T1], F_full)
 
 
+def test_sublattice_apbc_odd_filling_needs_complex_dtype():
+    # An odd number of fermions with an anti-periodic boundary has complex sectors of
+    # the translations, so a sublattice needs a complex default dtype, although it
+    # only shares parameters between translated pairs.
+    Chain(4, -1, PARTICLE_TYPE.spinful_fermion, (2, 1))
+    with pytest.raises(ValueError, match="set_default_dtype"):
+        GeneralPf(sublattice=(2,))
+    use_dtype(jnp.complex64)
+    assert GeneralPf(sublattice=(2,)).F.shape == (4 * 4 * 2,)
+    assert GeneralPf(sublattice=Translation([2])).F.shape == (4 * 4 * 2,)
+
+
+def _signed_translation(lattice, shift):
+    """
+    The translation T c^†_i T^-1 = phi_i c^†_g(i) of all modes by ``shift`` sites,
+    built from the convention only: a creation operator crossing the anti-periodic
+    boundary picks up a sign.
+    """
+    L = lattice.Nsites
+    x = np.arange(L) + shift
+    phi = float(lattice.boundary[0]) ** (x // L)
+    g = x % L
+    return np.concatenate([g, g + L]), np.concatenate([phi, phi])
+
+
+def test_sublattice_pairing_follows_the_boundary(x64):
+    # With anti-periodic boundaries a translation multiplies the creation operators
+    # crossing the boundary by a sign, so the pairing matrix of a translation
+    # invariant state obeys F[g(i), g(j)] = phi_i phi_j F[i, j] instead of being
+    # invariant under the permutation. The number of parameters is unchanged.
+    L = 6
+    lattice = Chain(L, -1, PARTICLE_TYPE.spinful_fermion, (3, 3))
+    g, phi = _signed_translation(lattice, 2)
+    g1, phi1 = _signed_translation(lattice, 1)
+
+    def defect(F_full, g, phi):
+        F_full = np.asarray(F_full)
+        if F_full.shape[0] == L:  # pairs of a spin-up with a spin-down fermion
+            return F_full[g[:L]][:, g[:L]] - phi[:L, None] * phi[None, L:] * F_full
+        return F_full[g][:, g] - phi[:, None] * phi[None, :] * F_full
+
+    sublattice = Translation([2])
+    models = [
+        SingletPair(sublattice=sublattice, dtype=jnp.float64),
+        GeneralPf(sublattice=sublattice, dtype=jnp.float64),
+    ]
+    F_fulls = eqx.filter_jit(lambda ms: [m.F_full for m in ms])(models)
+    for model, F_full, size in zip(models, F_fulls, [2 * 2 * 3, 4 * 4 * 3]):
+        assert model.F.size == size
+        assert F_full.dtype == jnp.float64  # real models stay real
+        scale = np.abs(np.asarray(F_full)).max()
+        assert np.abs(defect(F_full, g, phi)).max() < 1e-12 * scale
+        # one-site shifts are no symmetry of the two-site sublattice
+        assert np.abs(defect(F_full, g1, phi1)).max() > 1e-2 * scale
+        # nor is the bare permutation, without the boundary signs
+        assert np.abs(defect(F_full, g, np.ones(2 * L))).max() > 1e-2 * scale
+
+
+def test_sublattice_folds_covariant_pairing_exactly(x64):
+    # A full matrix that is translation covariant is reproduced exactly. Powers of
+    # the hopping matrix A[i, i-1] = sign[i, i-1] are covariant by construction.
+    L = 6
+    lattice = Chain(L, -1, PARTICLE_TYPE.spinful_fermion, (3, 3))
+    j = np.arange(L)
+    i = (j + 1) % L
+    A = np.zeros((L, L))
+    A[i, j] = lattice.sign[i, j]
+    G = 0.7 * np.eye(L) + 0.4 * A + 0.2 * A @ A + 0.3 * A.T
+    sublattice = Translation([1])
+    sp = SingletPair(F=jnp.asarray(G), sublattice=sublattice)
+    assert sp.F.size == L and sp.F.dtype == jnp.float64
+    np.testing.assert_allclose(sp.F_full, G, atol=1e-12)
+    # pairs of equal spins: antisymmetric covariant blocks
+    uu, dd = 0.5 * (A - A.T), 0.3 * (A @ A - (A @ A).T)
+    F = np.block([[uu, G], [-G.T, dd]])
+    pf = GeneralPf(F=jnp.asarray(F), sublattice=sublattice)
+    assert pf.F.dtype == jnp.float64
+    np.testing.assert_allclose(pf.F_full, F, atol=1e-12)
+
+
+@pytest.mark.parametrize("boundary", [1, -1, None])
+def test_sublattice_boundary_signs(boundary):
+    # only anti-periodic lattices have them, and only with a sublattice
+    if boundary is None:
+        Sites(4, PARTICLE_TYPE.spinful_fermion, (2, 2))
+        assert _get_boundary_sign(None) is None
+        return
+    Chain(4, boundary, PARTICLE_TYPE.spinful_fermion, (2, 2))
+    assert _get_boundary_sign(None) is None
+    sign = _get_boundary_sign(Translation([2]))
+    if boundary == 1:
+        assert sign is None
+    else:
+        # -1 for the pairs (i, j) with i < j
+        assert sign.dtype == np.int8
+        assert np.array_equal(sign, 1 - 2 * np.triu(np.ones((4, 4), dtype=int), 1))
+
+
 def test_sublattice_pairing_is_translation_invariant():
     # A sublattice (2,) shares the pairing amplitudes between pairs related by a
     # translation of two sites, with one parameter per orbit of site pairs. The spin
@@ -282,6 +387,17 @@ def test_sublattice_pairing_is_translation_invariant():
     _assert_translation_invariant(pf_full, L)
     assert sp_params.size == 2 * 2 * 3
     _assert_translation_invariant(sp_full, L)
+
+    # A matrix that isn't invariant is folded to the entry of the last pair of each
+    # parameter, whatever the backend does with the repeated indices of a scatter.
+    for params, matrix, get_index in [
+        (pf_params, F, _get_pfaffian_indices),
+        (sp_params, F_sp, _get_singlet_indices),
+    ]:
+        last = np.zeros(params.size, dtype=params.dtype)
+        # numpy keeps the last assignment of a repeated index
+        last[get_index(sublattice).ravel()] = np.asarray(matrix).ravel()
+        np.testing.assert_array_equal(np.asarray(params), last)
 
     # a tuple is the shape of the unit cell
     np.testing.assert_array_equal(GeneralPf(F=F, sublattice=(2,)).F, pf_params)

@@ -379,6 +379,52 @@ def test_generaljastrow_scalar_invariant_net_projects_product(x64):
     np.testing.assert_allclose([psi0, psi1], direct, rtol=0, atol=1e-12 * scale)
 
 
+def test_sublattice_apbc_odd_filling_needs_complex_dtype():
+    # An odd number of fermions with an anti-periodic boundary has complex sectors of
+    # the translations, so a sublattice needs a complex default dtype, although it
+    # only shares parameters between translated sites.
+    Chain(4, -1, PARTICLE_TYPE.spinful_fermion, Nparticles=(2, 1))
+    with pytest.raises(ValueError, match="set_default_dtype"):
+        Jastrow(sublattice=(2,))
+    use_dtype(jnp.complex64)
+    jastrow = Jastrow(sublattice=(2,))
+    assert jastrow.W.shape == (4 * 4 * 2,)
+    index = np.arange(8).reshape(2, 4)
+    shift = np.roll(index, -2, axis=1).ravel()
+    W = np.asarray(jastrow.W_full)
+    assert np.allclose(W[shift][:, shift], W)
+    assert Jastrow(sublattice=TransND()).W.shape == (2 * 2 * 4,)
+
+
+@pytest.mark.parametrize("sublattice", [None, (2,)])
+def test_generaljastrow_apbc_sublattice_projects_product_state(x64, sublattice):
+    # As test_generaljastrow_trans_symm_projects_product_state, with anti-periodic
+    # boundaries: restricting the sum to the sublattice of the reference state needs a
+    # reference that is invariant under the signed sublattice translations.
+    use_dtype(jnp.float64)
+    L = 4
+    Chain(L, -1, PARTICLE_TYPE.spinful_fermion, Nparticles=(2, 2))
+    symm = TransND(sector=2)
+    net = _CellNet(jnp.array(_CELL_W["spinful"]))
+    pf = GeneralPf(sublattice=sublattice)
+    gj = GeneralJastrow(net, pf, trans_symm=symm)
+    assert gj.sublattice == ((4,) if sublattice is None else sublattice)
+    configs = _spinful_configs()
+
+    def projected(s):
+        s_symm = symm.get_symm_spins(s)
+        x = jax.vmap(lambda t: pf(t) * net(t).mean(0)[0])(s_symm)
+        return symm.symmetrize(x, s).value()
+
+    @eqx.filter_jit
+    def check(gj, configs):
+        return jax.vmap(gj)(configs).value(), jax.vmap(projected)(configs)
+
+    psi, proj = map(np.asarray, check(gj, configs))
+    assert np.linalg.norm(proj) > 1e-3 * np.linalg.norm(psi) > 0
+    assert _fit_residual(psi, proj) < 1e-10 * np.max(np.abs(psi))
+
+
 def test_generaljastrow_rejects_non_invariant_jastrow():
     # a scalar Jastrow factor is shared by all translations, which only symmetrizes
     # the product if W is translation invariant; Jastrow() leaves every entry free

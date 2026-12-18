@@ -35,6 +35,56 @@ def _spinful_sector_configs(L, Nup, Ndn):
     )
 
 
+def _translate_amplitudes(lattice, shift, occs, psi):
+    """
+    <n|T|psi> on the Fock states |n> = prod_{i in n, ascending} c^†_i |0>, for the
+    translation T c^†_i T^-1 = phi_i c^†_g(i) by ``shift`` sites built from the
+    convention: a creation operator crossing the anti-periodic boundary picks up a
+    sign.
+    """
+    L = lattice.Nsites
+    x = np.arange(L) + shift
+    phi = float(lattice.boundary[0]) ** (x // L)
+    g = np.concatenate([x % L, x % L + L])
+    phi = np.concatenate([phi, phi])
+    row = {occ: k for k, occ in enumerate(occs)}
+    out = np.zeros(len(occs))
+    for k, occ in enumerate(occs):
+        new = g[list(occ)]
+        order = np.argsort(new)
+        pairs = itertools.combinations(order.tolist(), 2)
+        inversions = sum(a > b for a, b in pairs)
+        target = tuple(new[order].tolist())
+        out[row[target]] += (-1) ** inversions * np.prod(phi[list(occ)]) * psi[k]
+    return out
+
+
+@pytest.mark.parametrize("model_cls", [GeneralPf, SingletPair])
+def test_sublattice_state_is_translation_invariant(x64, model_cls):
+    # Brute force on all 36 configurations of 2 + 2 fermions on 4 sites: the
+    # mean-field state with a two-site sublattice is invariant under the translation
+    # by two sites, including the signs of the anti-periodic boundary, and not by
+    # one site.
+    L = 4
+    dtype = jnp.float64
+    use_dtype(dtype)
+    lattice = Chain(L, -1, PARTICLE_TYPE.spinful_fermion, Nparticles=(2, 2))
+    model = model_cls(sublattice=(2,), dtype=dtype)
+
+    ups = list(itertools.combinations(range(L), 2))
+    occs = [u + (d[0] + L, d[1] + L) for u in ups for d in ups]
+    configs = -np.ones((len(occs), 2 * L), np.float32)
+    for s, occ in zip(configs, occs):
+        s[list(occ)] = 1
+    psi = _amplitudes(model, jnp.asarray(configs))
+    assert psi.dtype == dtype  # real
+    scale = np.abs(psi).max()
+    T2 = _translate_amplitudes(lattice, 2, occs, psi)
+    np.testing.assert_allclose(T2, psi, rtol=0, atol=1e-12 * scale)
+    T1 = _translate_amplitudes(lattice, 1, occs, psi)
+    assert np.abs(T1 - psi).max() > 1e-3 * scale
+
+
 def _amplitudes(model, spins):
     return np.asarray(jax.jit(jax.vmap(lambda s: model(s).value()))(spins))
 
