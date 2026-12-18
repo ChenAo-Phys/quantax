@@ -3,11 +3,36 @@ import itertools
 from numpy.typing import ArrayLike, NDArray
 import numpy as np
 import jax
-from .sites import Sites
+from .sites import Sites, _parse_particle_type
 from ..global_defs import PARTICLE_TYPE
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
+
+
+def _parse_boundary(
+    boundary: int | Sequence[int] | NDArray[np.integer], ndim: int
+) -> NDArray[np.int64]:
+    """Standardizes the boundary condition to one of 0, 1 and -1 for each axis."""
+    try:
+        b = np.asarray(boundary)
+    except (TypeError, ValueError):  # e.g. a ragged sequence
+        b = np.asarray(np.nan)
+    if b.dtype.kind not in "biuf" or not np.all(np.isin(b, (-1, 0, 1))):
+        raise ValueError(
+            "Each boundary condition should be 0 (open), 1 (periodic) or -1 "
+            f"(anti-periodic), got {boundary}. Twisted boundary conditions are given "
+            "by complex couplings of the Hamiltonians along the directions of a "
+            "periodic lattice."
+        )
+    if b.ndim == 0:
+        b = np.full(ndim, b)
+    if b.shape != (ndim,):
+        raise ValueError(
+            f"The boundary condition should be a number or one number for each of the "
+            f"{ndim} axes, got {boundary}."
+        )
+    return b.astype(np.int64)
 
 
 class Lattice(Sites):
@@ -47,7 +72,9 @@ class Lattice(Sites):
             - 0: Open boundary condition (OBC)
             - -1: Anti-periodic boundary condition (APBC)
 
-            APBC is not allowed for spin systems.
+            APBC is not allowed for spin systems. Twisted boundary conditions are
+            given by complex couplings of the Hamiltonians along the directions of
+            a periodic lattice.
 
         :param particle_type:
             The particle type of the system: spin, spinful fermion, or spinless
@@ -77,11 +104,9 @@ class Lattice(Sites):
             self._site_offsets = np.asarray(site_offsets, dtype=np.float64)
         self._shape = (self._site_offsets.shape[0],) + tuple(extent)
 
-        if isinstance(boundary, int):
-            self._boundary = np.full(ndim, boundary, dtype=np.int64)
-        else:
-            self._boundary = np.asarray(boundary, dtype=np.int64)
-        if np.any(self._boundary == -1) and particle_type == PARTICLE_TYPE.spin:
+        self._boundary = _parse_boundary(boundary, ndim)
+        is_spin = _parse_particle_type(particle_type) == PARTICLE_TYPE.spin
+        if np.any(self._boundary == -1) and is_spin:
             raise ValueError(
                 "Spin system can't have anti-periodic boundary conditions."
             )

@@ -1,3 +1,4 @@
+import warnings
 import pytest
 import numpy as np
 import quantax as qtx
@@ -40,6 +41,43 @@ def test_particle_types(particle_type, Nparticles, double_occ, expected):
 
 
 # --- neighbors of sites without a lattice ---
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(boundary=-1, particle_type="spin"),
+        dict(boundary=0.5, particle_type="spinless_fermion"),
+        dict(boundary=[1, 1], particle_type="spinless_fermion"),
+        dict(particle_type="boson"),
+        # arguments rejected by `Sites`, after the boundary was accepted
+        dict(particle_type="spinless_fermion", Nparticles=(1, 1)),
+        dict(particle_type="spinless_fermion", double_occ=True),
+    ],
+)
+def test_rejected_lattice_registers_no_sites(kwargs):
+    # a lattice rejected for its arguments doesn't become the global sites
+    with pytest.raises(ValueError):
+        Chain(4, **kwargs)
+    with pytest.raises(RuntimeError, match="hasn't been defined"):
+        qtx.get_sites()
+    # and doesn't replace the defined ones
+    chain = Chain(4)
+    with pytest.raises(ValueError), warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the warning of redefined sites
+        Chain(4, **kwargs)
+    assert qtx.get_sites() is chain
+
+
+@pytest.mark.parametrize("particle_type", [0, "spin", qtx.PARTICLE_TYPE.spin])
+def test_particle_type_by_value_or_name(particle_type):
+    assert Sites(2, particle_type).particle_type is qtx.PARTICLE_TYPE.spin
+
+
+@pytest.mark.parametrize("particle_type", [3, "boson", None, 1.5])
+def test_unknown_particle_type_raises(particle_type):
+    with pytest.raises(ValueError, match="Unknown particle type"):
+        Sites(2, particle_type)
 
 
 def test_sites_neighbors_without_lattice():

@@ -11,6 +11,16 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
 
 
+def _parse_particle_type(particle_type: PARTICLE_TYPE | str) -> PARTICLE_TYPE:
+    """Converts the name or value of a particle type to its `PARTICLE_TYPE` member."""
+    try:
+        if isinstance(particle_type, str):
+            return PARTICLE_TYPE[particle_type.lower().replace(" ", "_")]
+        return PARTICLE_TYPE(particle_type)
+    except (KeyError, ValueError):
+        raise ValueError(f"Unknown particle type: {particle_type}") from None
+
+
 class Sites:
     """
     A collection of multiple spins or fermions that make up the quantum system.
@@ -58,16 +68,10 @@ class Sites:
                 "Quantax treats the `Sites` as a global constant."
                 "Defining multiple `Sites` might lead to unexpected behaviors."
             )
-        Sites._SITES = self
 
         self._Nsites = Nsites
 
-        if isinstance(particle_type, str):
-            name = particle_type.lower().replace(" ", "_")
-            try:
-                particle_type = PARTICLE_TYPE[name]
-            except KeyError:
-                raise ValueError(f"Unknown particle type: {particle_type}") from None
+        particle_type = _parse_particle_type(particle_type)
         self._particle_type = particle_type
 
         if Nparticles is None:
@@ -111,6 +115,8 @@ class Sites:
         self._dist = None
         self._sign = None
         self._neighbors = []
+
+        Sites._SITES = self
 
     @property
     def Nsites(self) -> int:

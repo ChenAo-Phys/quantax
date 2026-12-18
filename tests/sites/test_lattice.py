@@ -13,6 +13,7 @@ from quantax.sites import (
     Pyrochlore,
 )
 from quantax.symmetry import Translation
+from quantax.global_defs import PARTICLE_TYPE
 
 
 def _min_image(lattice):
@@ -46,6 +47,12 @@ def _shell(dist, n):
         return np.zeros((0, 2), dtype=np.int64)
     pairs = np.argwhere(np.isclose(dist, values[n - 1]))
     return pairs[pairs[:, 0] < pairs[:, 1]]
+
+
+def _honeycomb(L, boundary=1, particle_type="spin"):
+    a = [[1, 0], [0.5, np.sqrt(0.75)]]
+    offsets = [[0, 0], [0.5, np.sqrt(0.75) / 3]]
+    return Lattice([L, L], a, offsets, boundary, particle_type)
 
 
 # --- geometry ---
@@ -91,6 +98,7 @@ def test_lattice_geometry():
         (lambda: Triangular([6, 2], [1, -1], particle_type="spinless_fermion"), None),
         (lambda: Triangular([8, 2], boundary=[0, 1]), None),
         (lambda: Pyrochlore([2, 2, 1]), None),
+        (lambda: _honeycomb(3, -1, "spinless_fermion"), 3),
     ],
     ids=[
         "chain_apbc",
@@ -106,6 +114,7 @@ def test_lattice_geometry():
         "triangular_6x2_mixed_bc",
         "triangular_cylinder",
         "pyrochlore_2x2x1",
+        "honeycomb_apbc",
     ],
 )
 def test_dist_sign_neighbors_match_min_image(lattice, z1):
@@ -201,7 +210,10 @@ def test_bond_signs_are_translation_covariant(lattice, n_neighbor):
     for vector in np.eye(lattice.ndim, dtype=np.int64):
         T = Translation(vector)
         U = np.zeros((N, N))
-        U[np.asarray(T._generator[0]), np.arange(N)] = T._generator_sign[0]
+        # the elements are the powers of the generator g, with the sign of
+        # c_i -> s_i c_g(i) stored on the site g(i)
+        g = np.asarray(T._perm[1])
+        U[g, np.arange(N)] = np.asarray(T._perm_sign[1])[g]
         for bonds in shells:
             sign = lattice.sign[bonds[:, 0], bonds[:, 1]]
             h = np.zeros((N, N))
@@ -317,9 +329,75 @@ def test_plot_hides_boundary_bonds():
 # --- error handling ---
 
 
-def test_spin_apbc_raises():
-    with pytest.raises(ValueError):
-        Chain(4, boundary=-1)
+@pytest.mark.parametrize("particle_type", [PARTICLE_TYPE.spin, "spin", "Spin", 0])
+@pytest.mark.parametrize("boundary", [-1, -1.0, [1, -1]])
+def test_spin_apbc_raises(boundary, particle_type):
+    with pytest.raises(ValueError, match="anti-periodic"):
+        Square(4, boundary, particle_type)
+    # the default particle type is the spin
+    with pytest.raises(ValueError, match="anti-periodic"):
+        Square(4, boundary)
+
+
+@pytest.mark.parametrize(
+    "boundary, expected",
+    [
+        (1, [1, 1]),
+        (-1, [-1, -1]),
+        (0, [0, 0]),
+        # numpy scalars and real numbers of integer value
+        (np.int64(-1), [-1, -1]),
+        (-1.0, [-1, -1]),
+        (True, [1, 1]),
+        # one number per axis
+        ([0, 1], [0, 1]),
+        ((1, -1.0), [1, -1]),
+        (np.array([-1, 1], dtype=np.int8), [-1, 1]),
+    ],
+)
+def test_boundary_is_stored_as_integers(boundary, expected):
+    lattice = Grid([3, 4], boundary, particle_type="spinless_fermion")
+    assert lattice.boundary.dtype == np.int64 and lattice.boundary.shape == (2,)
+    assert np.array_equal(lattice.boundary, expected)
+    assert lattice.sign.dtype == np.int64
+
+
+@pytest.mark.parametrize(
+    "boundary, message",
+    [
+        # neither open, periodic nor anti-periodic
+        (0.5, "should be 0"),
+        (2, "should be 0"),
+        ([1, -2], "should be 0"),
+        (np.nan, "should be 0"),
+        # twisted boundary conditions are complex couplings of the Hamiltonians
+        (1j, "complex couplings of the Hamiltonians"),
+        ([1, np.exp(0.7j)], "complex couplings of the Hamiltonians"),
+        (-1 + 0j, "complex couplings of the Hamiltonians"),
+        # not numbers
+        ("1", "should be 0"),
+        (None, "should be 0"),
+        ([[1], [1, 1]], "should be 0"),
+        # not one number per axis
+        ([1], "each of the 2 axes"),
+        ([1, 1, 1], "each of the 2 axes"),
+        ([[1, 1]], "each of the 2 axes"),
+        ([], "each of the 2 axes"),
+    ],
+)
+def test_invalid_boundary_raises(boundary, message):
+    with pytest.raises(ValueError, match=message):
+        Grid([3, 4], boundary, particle_type="spinless_fermion")
+
+
+def test_three_shortest_images_of_two_signs():
+    # The next-nearest pairs of a 3x3 triangular lattice have three shortest images,
+    # a1 + a2, a2 - 2 a1 and a1 - 2 a2 for sites 0 and 4. With anti-periodic
+    # boundaries their signs are (+, -, -), and the bond keeps the sign of their sum.
+    lattice = Triangular(3, boundary=-1, particle_type="spinless_fermion")
+    assert lattice.sign[0, 4] == -1
+    bonds, sign = lattice.get_neighbor(2, return_sign=True)
+    assert len(bonds) == 9 and np.all(np.abs(sign) == 1)
 
 
 def test_triangular_wrong_extent_raises():
