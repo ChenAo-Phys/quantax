@@ -4,6 +4,11 @@ import quantax as qtx
 import quantax.symmetry.common_symmetries as common_symmetries
 from quantax.sites import Sites
 
+# The tests compare single-precision results with exact references to the accuracy
+# of float32, as computed on CPU. GPU computes the matmuls and convolutions of float32
+# in TF32 by default, so the full precision is requested for it as well.
+jax.config.update("jax_default_matmul_precision", "highest")
+
 
 def _reset_globals():
     qtx.set_random_seed(42)
