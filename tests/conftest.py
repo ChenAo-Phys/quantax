@@ -35,6 +35,15 @@ def reset_quantax_globals():
 
 
 @pytest.fixture
+def new_system():
+    """
+    Function that forgets the defined system and resets the global state of quantax,
+    as it is done between the tests, for a test that compares two systems.
+    """
+    return _reset_globals
+
+
+@pytest.fixture
 def x64():
     """Enable 64-bit precision for the scope of a test.
 

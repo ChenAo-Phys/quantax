@@ -94,6 +94,7 @@ sites (global) → operator → model → state → sampler → optimizer → lo
 
 - Spin configurations are represented as ±1 arrays internally; basis conversion to QuSpin's 0/1 convention happens in [quantax/utils/basis.py](quantax/utils/basis.py).
 - Tutorials in [tutorials/](tutorials/) are arranged roughly in learning order (`quick_start` → `build_net` → `local_updates` → `dynamics`); [examples/](examples/) holds more advanced cases (`RBM.ipynb`, `Backflow.ipynb`, `MinSR.ipynb`, `TDVP.ipynb`).
+- Boundary conditions of a `Lattice` are one integer per axis: 0 (open), 1 (periodic) or -1 (anti-periodic, fermions only). Twisted boundary conditions are not a property of the lattice: they are the phases of complex couplings of the Hamiltonians in [quantax/operator/common_operators.py](quantax/operator/common_operators.py) along the directions of a periodic lattice.
 - Commit messages are short imperative phrases (e.g., "add norm_clip to SPRING and MARCH", "update QNGD"). No enforced format.
 - JAX `float64` is *not* enabled by default; to enable it, call `jax.config.update("jax_enable_x64", True)`. To use it as default dtype in Quantax, call `quantax.set_default_dtype(jnp.float64)`.
 - On GPU, JAX defaults to TF32 matmul precision; for full float32, call `jax.config.update("jax_default_matmul_precision", "highest")`.
