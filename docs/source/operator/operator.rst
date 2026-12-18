@@ -49,6 +49,9 @@ For example,
     op1 = -create(0, 0)
     op2 = create(0, 4)
 
+The number operators are products :math:`c^† c`, so they carry no sign:
+``number(0, 4)`` is ``number(0, 0)``.
+
 
 .. autosummary::
     :toctree:

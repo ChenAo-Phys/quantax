@@ -15,7 +15,9 @@ acting on one site, and accepts the site through a common ``*index`` convention:
   Out-of-range coordinates wrap around according to the boundary condition of each
   axis, and every wrap multiplies the operator strength by the boundary sign
   (``+1`` for PBC, ``-1`` for APBC, ``0`` for OBC). For example, on an anti-periodic
-  chain ``sigma_z(-1)`` addresses the last site with a flipped sign.
+  chain ``create(-1)`` addresses the last site with a flipped sign. The number
+  operators and :math:`\sigma^z` are products :math:`c^† c`, so they carry no sign,
+  ``number(x + L)`` is ``number(x)``, and only vanish across an open boundary.
 """
 
 from __future__ import annotations
@@ -68,7 +70,11 @@ def _get_site_operator(
             xyz.append(x % l)
             sign.append(bc ** abs(x // l))
         idx = sites.index_from_xyz[tuple(xyz)].item()
-        strength *= np.prod(sign).item()
+        factor = np.prod(sign).item()
+        if opstr in ("n", "z"):
+            # c^† c has no sign, and only vanishes across an open boundary
+            factor = abs(factor)
+        strength *= factor
     if is_fermion_down:
         idx += sites.Nsites
 
