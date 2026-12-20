@@ -28,7 +28,7 @@ from ..utils import (
     chunk_map,
     PsiArray,
 )
-from ..global_defs import PARTICLE_TYPE, get_sites, get_default_dtype
+from ..global_defs import PARTICLE_TYPE, get_sites, get_default_dtype, is_default_cpl
 
 if TYPE_CHECKING:
     import quspin.operators
@@ -350,6 +350,23 @@ def _Oloc(
     return Oloc
 
 
+def _match_default_dtype(strength: Sequence[complex]) -> list[complex]:
+    """
+    Operator strengths that fit the default data type. With a real default data type
+    they are returned as real numbers, and an imaginary part raises a ValueError.
+    """
+    if is_default_cpl():
+        return list(strength)
+    # imaginary parts of rounding errors are dropped, e.g. after (H * z) / z
+    if any(abs(J.imag) > 1e-12 * abs(J) for J in strength):
+        raise ValueError(
+            "The operator has complex strengths, which require a complex default "
+            "data type. Call `quantax.set_default_dtype` with a complex data type, "
+            "e.g. `jnp.complex64`."
+        )
+    return [J.real for J in strength]
+
+
 @dataclass
 class OpTerm:
     """
@@ -512,7 +529,9 @@ class Operator:
             A function that takes an operator string and its corresponding site indices,
             and returns a dictionary of update_mode.
         """
-        self._jax_op_list = []
+        # set at the end, so that it isn't left incomplete if a strength is rejected
+        self._jax_op_list = None
+        jax_op_list = []
 
         update_mode = {}
         values_dict = {}
@@ -536,12 +555,15 @@ class Operator:
             op_list = []
             for opstr, strength, indices in op:
                 strength = jnp.asarray(
-                    strength, dtype=get_default_dtype(), device=sharding
+                    _match_default_dtype(strength),
+                    dtype=get_default_dtype(),
+                    device=sharding,
                 )
                 indices = jnp.asarray(indices, dtype=jnp.int32, device=sharding)
                 op_term = OpTermJAX(opstr, strength, indices)
                 op_list.append(op_term)
-            self._jax_op_list.append((update_mode, tuple(op_list)))
+            jax_op_list.append((update_mode, tuple(op_list)))
+        self._jax_op_list = jax_op_list
 
     def get_quspin_op(
         self, symm: Symmetry | None = None
@@ -560,6 +582,9 @@ class Operator:
             symm = Identity()
         symm.basis_make()
         if symm not in self._quspin_op:
+            for op_term in self.op_list:
+                # QuSpin would silently drop the imaginary part
+                _match_default_dtype(op_term.strength)
             static_list = self.quspin_static_list
             self._quspin_op[symm] = hamiltonian(
                 static_list=static_list,

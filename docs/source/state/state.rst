@@ -23,20 +23,3 @@ Variational state
 
     Variational
     VS_TYPE
-
-
-Mean-field states
------------------
-
-.. autosummary::
-    :nosignatures:
-    :toctree:
-
-    MeanFieldFermionState
-    GeneralDetState
-    RestrictedDetState
-    UnrestrictedDetState
-    MultiDetState
-    GeneralPfState
-    SingletPairState
-    MultiPfState

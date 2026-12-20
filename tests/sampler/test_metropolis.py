@@ -9,7 +9,7 @@ import pytest
 from scipy.stats import chi2
 from quantax.sites import Chain
 from quantax.state import State, DenseState, Variational
-from quantax.model import SingletPair
+from quantax.model import BCS
 from quantax.symmetry import Identity
 from quantax.operator import create_u, annihilate_u, sigma_z
 from quantax.sampler import (
@@ -725,7 +725,7 @@ def test_mixsampler_merges_update_modes():
     # uses them. A sampler lacking the update modes required by such a state falls
     # back to the plain forward pass with a warning.
     Chain(4, particle_type="spinful_fermion", Nparticles=(2, 2))
-    ref_state = Variational(SingletPair())
+    ref_state = Variational(BCS())
     dense_state = _sector_dense_state(lambda c: np.ones(len(c)))
     assert ref_state.use_ref and not dense_state.use_ref
 
@@ -822,7 +822,7 @@ def test_mixsampler_candidates_follow_components():
 
 def test_mixsampler_chunked_ref_sweep_samples_target_distribution():
     # Mixed ParticleHopUp/Dn proposals evaluated in one batch through the low-rank
-    # updates of SingletPair (merged update modes, free steps for hops onto occupied
+    # updates of BCS (merged update modes, free steps for hops onto occupied
     # sites) must reproduce the exact |psi|^n over all configurations. With `use_ref`
     # the sweep is chunked by `ref_chunk`, and the sampler returns no psi, which
     # `Operator.Oloc` (here of a single hopping term, cheap to compile) fills in by
@@ -830,14 +830,14 @@ def test_mixsampler_chunked_ref_sweep_samples_target_distribution():
     # must be normalized over all samples, not per chunk, which biased the mean by
     # the zero-padding ratio for reweight != 2.
     Chain(4, particle_type="spinful_fermion", Nparticles=(2, 2))
-    # A smooth pairing matrix: the default paired Fermi sea is peaked on 6 of the
-    # 36 configurations and its Metropolis chain relaxes only in ~2000 steps,
+    # A smooth pairing matrix: an on-site pairing with 10% noise is peaked on 6 of
+    # the 36 configurations and its Metropolis chain relaxes only in ~2000 steps,
     # whereas this one relaxes in ~15 steps (spectral gap 0.065).
     N = get_sites().Nsites
     F = 1 + 0.5 * np.cos(np.subtract.outer(np.arange(N), np.arange(N)) * np.pi / 2)
     F += 0.2 * np.random.default_rng(0).standard_normal((N, N))
     chunk = 40
-    state = Variational(SingletPair(F=jnp.asarray(F, jnp.float32)), max_parallel=chunk)
+    state = Variational(BCS(F=jnp.asarray(F, jnp.float32)), max_parallel=chunk)
     reweight = 1.0
     configs, p_exact = _exact_probs(state, reweight)
 

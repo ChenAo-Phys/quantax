@@ -47,7 +47,7 @@ import quantax as qtx
 jax.config.update("jax_default_matmul_precision", "tensorfloat32")
 
 lattice = qtx.sites.Square(10, Nparticles=(50, 50))
-H = qtx.operator.Heisenberg(J=[1.0, 0.5], n_neighbor=[1, 2], msr=True)
+H = qtx.operator.Heisenberg(J=[1.0, 0.5], neighbor=[1, 2], msr=True)
 
 NSAMPLES_PER_DEVICE = 2048  # from Step 1 of the time-bench skill
 NSAMPLES = NSAMPLES_PER_DEVICE * jax.device_count()  # weak scaling

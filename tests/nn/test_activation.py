@@ -54,7 +54,7 @@ def test_sinhp1_by_log_complex_raises():
         sinhp1_by_log(jnp.asarray(CPLX))
 
 
-# sinh(x) + 1 is exactly 0 in float32 at x0
+# sinh(x) + 1 is exactly 0 in float32 at x0, with the exp of CPU
 X0 = np.float32(-0.8813735842704773)
 
 
@@ -73,8 +73,10 @@ def test_sinhp1_by_log_exact_zero_has_finite_gradient():
     f = jax.jit(lambda x: (sinhp1_by_log(x).logabs, jax.grad(_log_surrogate)(x)))
     logabs, grad = f(x)
     # sig of x0 is exactly 0 and gets the eps^2 shift (logabs ~ -31), while the
-    # float32 rounding of a nonzero sig would give logabs ~ -16
-    assert np.isfinite(logabs[0]) and logabs[0] < -25
+    # float32 rounding of a nonzero sig would give logabs ~ -16. The exp of GPU rounds
+    # differently and gives no exact zero around x0.
+    assert np.isfinite(logabs[0])
+    assert logabs[0] < -25 or jax.default_backend() != "cpu"
     x64 = np.asarray(x, np.float64)
     expected = np.cosh(x64) / np.sum(np.sinh(x64) + 1)
     assert np.all(np.isfinite(np.asarray(grad)))

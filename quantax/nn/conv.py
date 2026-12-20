@@ -69,7 +69,10 @@ class ConvSymmetrize(RawInputLayer):
 
             - ``None`` (default): Unit translations are imposed along all periodic
               axes, and outputs are averaged along all open axes. For fully open
-              boundaries, this reduces to the average over all positions.
+              boundaries, this reduces to the average over all positions. For an
+              odd number of fermions with anti-periodic boundaries, the sector
+              requires a complex default data type, see
+              `~quantax.symmetry.Translation`.
 
             - `~quantax.symmetry.Identity`: The layer leaves inputs unchanged.
 

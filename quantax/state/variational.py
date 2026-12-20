@@ -261,7 +261,10 @@ class Variational(State):
 
     def _init_model_info(self, model: Callable[[jax.Array], PsiArray]) -> None:
         self._model = filter_tree_map(to_replicated_array, model)
-        self._holomorphic = getattr(model, "holomorphic", False)
+        # An anti-unitary symmetry conjugates the wave function, which is then not
+        # holomorphic in the parameters.
+        holomorphic = getattr(model, "holomorphic", False)
+        self._holomorphic = holomorphic and not self.symm.antiunitary.any()
 
         params, _ = eqx.partition(self._model, eqx.is_inexact_array)
         leaves = jax.tree.leaves(params)

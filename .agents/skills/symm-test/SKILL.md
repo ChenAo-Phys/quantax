@@ -14,7 +14,8 @@ O_T = \frac{\langle\psi|T|\psi\rangle \langle\psi|T^{-1}|\psi\rangle}
       \mathrm{mean}\!\left[\sigma_{T^{-1}}(s)\frac{\psi(T^{-1}s)}{\psi(s)}\right],
 $$
 
-the **squared** normalized overlap ($\sigma$ = fermionic permutation sign, 1 for
+the **squared** normalized overlap ($\sigma$ = fermionic permutation sign,
+including the signs of anti-periodic boundaries; 1 for
 spins). Interpretation:
 
 - $O_T \approx 0$: the state breaks $T$ — projection onto this element is
@@ -31,8 +32,9 @@ from $|\psi|^2$ (`reweight=2`); otherwise also set `prob` and call
 
 ## Estimator facts (don't mistake these for bugs)
 
-- $O_T = O_{T^{-1}}$ **exactly** by construction, and elements related by an
-  architecture-exact symmetry give exactly equal $O_T$ — repeated values in
+- $O_T = O_{T^{-1}}$ **exactly** by construction (for fermions with
+  anti-periodic boundaries: at fixed particle numbers), and elements related by
+  an architecture-exact symmetry give exactly equal $O_T$ — repeated values in
   the output are consistency, not a copy-paste error.
 - The identity element gives $1 \pm 0$; any element enforced exactly by the
   network (CNN translations; sublattice-embedding periodicity, e.g.
@@ -66,12 +68,20 @@ from $|\psi|^2$ (`reweight=2`); otherwise also set `prob` and call
 
 ## Quantax transformation mechanics
 
-- Transformed config: `spins[:, symm._perm[g]]`. The inverse $T^{-1}$ is the
-  group element $g'$ with `perm[g'] == argsort(perm[g])`; reuse its sign
-  column and forward. With anti-periodic boundaries the fermion sign of
-  $T^{-1}$ differs from that of $T$ (`_perm_sign` rows belong to their own
+- Transformed config: `spins[:, symm._perm[g]]`. The inverse $T^{-1}$ comes
+  from the group element $g'$ with `perm[g'] == argsort(perm[g])`; reuse its
+  sign column and forward. With anti-periodic boundaries the fermion sign of
+  $g'$ differs from that of $T$ (`_perm_sign` rows belong to their own
   element), so pairing `argsort(perm[g])` with `_perm_sign[g]` is wrong.
   Characters are ignored — the diagnostic assumes the trivial sector.
+- With these boundaries $g'$ inverts only the permutation of $T$, not the
+  operator: $U_{g'}U_T$ multiplies every occupied mode by a sign
+  (`_perm_sign[g'] * _perm_sign[g][perm[g]]`) instead of being the identity,
+  $T^L = (-1)^N$. Multiply the $g'$ column by this product to get $T^{-1}$, as
+  `get_overlap` does; without it $O_T$ turns negative for an odd number of
+  fermions. For the same reason an exactly enforced translation then has the
+  constant ratio $x = \lambda$, the eigenvalue $e^{i\pi(2q+1)/n}$ of its
+  sector (see `Translation`), instead of 1.
 - `state(s)` returns the **projected** amplitude of
   `Variational(..., symm=S)`: the projection lives in Variational's forward,
   not in `state.model`. Elements of S give $O_T = 1$ by construction, another
@@ -90,10 +100,18 @@ from $|\psi|^2$ (`reweight=2`); otherwise also set `prob` and call
   inversion — `_perm` holds only the identity and the flip lives in
   `symm.Z2_inversion`, so the transformed config is `-s`. A `_perm`-only
   implementation silently measures the identity and reports overlap 1.
+- Anti-unitary elements, e.g. of `SpinInverse(conj=True)` (the spin flip
+  followed by the complex conjugation), are flagged in `symm.antiunitary`. For
+  such an $A$ the estimator is $x = \sigma_T(s)\,\psi^*(Ts)/\psi(s)$ and
+  $O_A = |\mathrm{mean}[x]|^2$:
+  $\langle\psi|A\psi\rangle\langle\psi|A^{-1}\psi\rangle$ would rotate with the
+  global phase of $\psi$. `get_overlap` handles them, a `_perm`-only
+  implementation silently measures the unitary spin flip.
 - Composite generators (e.g. translate-then-spin-flip for fermions): compose
-  permutations as `g1[g2]` and wrap in `Symmetry(g_composed)`. This drops the
-  boundary signs, so under anti-periodic boundaries test the `@` product group
-  instead: it keeps `_perm_sign` and contains every product element.
+  permutations as `g1[g2]` and wrap in `Symmetry.from_generator(g_composed)`.
+  This drops the boundary signs, so under anti-periodic boundaries test the `@`
+  product group instead: it keeps `_perm_sign` and contains every product
+  element.
 - With `Heisenberg(msr=True)` the state lives in the MSR-rotated basis. Any
   lattice isometry maps the two sublattices uniformly, so at fixed even
   $N_\downarrow$ the MSR sign cancels in the ratio — no correction needed.

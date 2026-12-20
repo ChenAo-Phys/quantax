@@ -36,7 +36,6 @@ You don't have to follow them one by one. Feel free to jump to the ones that int
    tutorials/samples
    tutorials/J1J2
    tutorials/triangular
-   tutorials/fermion_mf
    tutorials/neural_jastrow
    tutorials/dynamics
    tutorials/local_updates

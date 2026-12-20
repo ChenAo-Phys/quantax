@@ -5,6 +5,37 @@ If you would like to add your publication to this list, please contact
 `chenao.phys@gmail.com <mailto:chenao.phys@gmail.com>`_.
 
 
+**Scalable simulation of strongly correlated fermions with neural Gaussian tensor networks**
+
+- Authors: Runze Chi, Ao Chen, and Garnet Kin-Lic Chan
+- Preprint: `arXiv:2611.26604 (2026) <https://arxiv.org/abs/2611.26604>`_
+
+
+**Evidence for a Dirac spin liquid in the kagome Heisenberg antiferromagnet from high-precision neural-network quantum states**
+
+- Authors: Zheng-Hang Sun, Christopher Roth, Ao Chen, and Markus Heyl
+- Preprint: `arXiv:2611.05174 (2026) <https://arxiv.org/abs/2611.05174>`_
+
+
+**Extreme competition between stripes and superconductivity in the hole-doped Hubbard model**
+
+- Authors: Ao Chen, Johnnie Gray, Si-Jing Du, and Garnet Kin-Lic Chan
+- Preprint: `arXiv:2610.30321 (2026) <https://arxiv.org/abs/2610.30321>`_
+
+
+**Neural-quantum-state based downfolding of the three-band Emery model for cuprates and nickelates**
+
+- Authors: Hannah Lange, Julius F. A. Tirpitz, and Annabelle Bohrdt
+- Preprint: `arXiv:2609.38150 (2026) <https://arxiv.org/abs/2609.38150>`_
+
+
+**Neural network-augmented Pfaffian wave-functions for scalable simulations of interacting fermions**
+
+- Authors: Ao Chen, Zhou-Quan Wan, Anirvan Sengupta, Antoine Georges, and Christopher Roth
+- Paper: `Proc. Natl. Acad. Sci. U.S.A. 123, e2535288123 (2026) <https://www.pnas.org/doi/abs/10.1073/pnas.2535288123>`_
+- Preprint: `arXiv:2507.10705 (2025) <https://arxiv.org/abs/2507.10705>`_
+
+
 **Convolutional transformer wave functions**
 
 - Authors: Ao Chen, Vighnesh Dattatraya Naik, and Markus Heyl
@@ -29,12 +60,6 @@ If you would like to add your publication to this list, please contact
 
 - Authors: Christopher Roth, Ao Chen, Anirvan Sengupta, and Antoine Georges
 - Preprint: `arXiv:2511.07566 (2025) <https://arxiv.org/abs/2511.07566>`_
-
-
-**Neural network-augmented Pfaffian wave-functions for scalable simulations of interacting fermions**
-
-- Authors: Ao Chen, Zhou-Quan Wan, Anirvan Sengupta, Antoine Georges, and Christopher Roth
-- Preprint: `arXiv:2507.10705 (2025) <https://arxiv.org/abs/2507.10705>`_
 
 
 **Empowering deep neural quantum states through efficient optimization**

@@ -3,11 +3,36 @@ import itertools
 from numpy.typing import ArrayLike, NDArray
 import numpy as np
 import jax
-from .sites import Sites
+from .sites import Sites, _parse_particle_type
 from ..global_defs import PARTICLE_TYPE
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
+
+
+def _parse_boundary(
+    boundary: int | Sequence[int] | NDArray[np.integer], ndim: int
+) -> NDArray[np.int64]:
+    """Standardizes the boundary condition to one of 0, 1 and -1 for each axis."""
+    try:
+        b = np.asarray(boundary)
+    except (TypeError, ValueError):  # e.g. a ragged sequence
+        b = np.asarray(np.nan)
+    if b.dtype.kind not in "biuf" or not np.all(np.isin(b, (-1, 0, 1))):
+        raise ValueError(
+            "Each boundary condition should be 0 (open), 1 (periodic) or -1 "
+            f"(anti-periodic), got {boundary}. Twisted boundary conditions are given "
+            "by complex couplings of the Hamiltonians along the directions of a "
+            "periodic lattice."
+        )
+    if b.ndim == 0:
+        b = np.full(ndim, b)
+    if b.shape != (ndim,):
+        raise ValueError(
+            f"The boundary condition should be a number or one number for each of the "
+            f"{ndim} axes, got {boundary}."
+        )
+    return b.astype(np.int64)
 
 
 class Lattice(Sites):
@@ -47,7 +72,9 @@ class Lattice(Sites):
             - 0: Open boundary condition (OBC)
             - -1: Anti-periodic boundary condition (APBC)
 
-            APBC is not allowed for spin systems.
+            APBC is not allowed for spin systems. Twisted boundary conditions are
+            given by complex couplings of the Hamiltonians along the directions of
+            a periodic lattice.
 
         :param particle_type:
             The particle type of the system: spin, spinful fermion, or spinless
@@ -77,11 +104,9 @@ class Lattice(Sites):
             self._site_offsets = np.asarray(site_offsets, dtype=np.float64)
         self._shape = (self._site_offsets.shape[0],) + tuple(extent)
 
-        if isinstance(boundary, int):
-            self._boundary = np.full(ndim, boundary, dtype=np.int64)
-        else:
-            self._boundary = np.asarray(boundary, dtype=np.int64)
-        if np.any(self._boundary == -1) and particle_type == PARTICLE_TYPE.spin:
+        self._boundary = _parse_boundary(boundary, ndim)
+        is_spin = _parse_particle_type(particle_type) == PARTICLE_TYPE.spin
+        if np.any(self._boundary == -1) and is_spin:
             raise ValueError(
                 "Spin system can't have anti-periodic boundary conditions."
             )
@@ -222,55 +247,6 @@ class Lattice(Sites):
         sign = [self._slice_diff(idx, sign) for idx in range(self.Nsites)]
         sign = np.stack(sign, axis=0)
         return dist, sign
-
-    def orbitals(
-        self, use_real: bool = False
-    ) -> NDArray[np.floating | np.complexfloating]:
-        r"""
-        Get the single-particle orbitals in momentum space, sorted by tight-binding
-        energy.
-
-        :param use_real:
-            Whether to return real-valued orbitals.
-
-        :return:
-            Orbital $\phi_{i\alpha}$ of shape (Nsites, Nsites), where i represents
-            different sites and $\alpha$ represents different k-orbitals. For lattices
-            with multiple sites per unit cell, the orbitals are block-diagonal in the
-            sublattice, i.e. each k-orbital is a plane wave localized on one sublattice.
-        """
-        shape = np.asarray(self.shape[1:])
-        ncells = self.ncells
-
-        # k-points in the first Brillouin zone, one per unit cell. The first ``ncells``
-        # sites are sublattice 0 and run over all cells, so their xyz are the cell grid.
-        kpts = self.xyz_from_index[:ncells, 1:]
-        k = (kpts / shape[None]) @ self.reciprocal_vectors
-        if use_real:
-            # Keep one k of each {k, -k} pair (the smaller flat index); self-paired
-            # points are kept once. Works for even and odd extents alike.
-            flat = np.ravel_multi_index(kpts.T, shape)
-            neg_flat = np.ravel_multi_index(((-kpts) % shape).T, shape)
-            k = k[flat <= neg_flat]
-
-        ka = np.einsum("ni,mi->nm", k, self.basis_vectors)
-        E0 = -2 * np.sum(np.cos(ka), axis=1)  # tight-binding energy
-        k = k[np.argsort(E0)]
-
-        # plane waves on a single sublattice (the first ``ncells`` sites)
-        kr = np.einsum("ki,ni->nk", k, self.coord[:ncells])
-        if use_real:
-            orbs1 = np.cos(kr) * np.sqrt(2 / ncells)
-            orbs2 = np.sin(kr) * np.sqrt(2 / ncells)
-            orbs = np.stack([orbs1, orbs2], axis=2).reshape(ncells, -1)
-            all_zero = np.all(np.isclose(orbs, 0.0), axis=0)
-            orbs[:, np.flatnonzero(all_zero) - 1] /= np.sqrt(2)
-            orbs = orbs[:, ~all_zero]
-        else:
-            orbs = np.exp(1j * kr) / np.sqrt(ncells)
-
-        # tile block-diagonally over the sublattices; a no-op when there is one site
-        return np.kron(np.eye(self.shape[0]), orbs)
 
     @overload
     def to_neighbor_repr(self, x: NDArray) -> NDArray: ...

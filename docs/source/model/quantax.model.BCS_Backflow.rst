@@ -1,9 +1,9 @@
-﻿quantax.model.DetBackflow
-=========================
+﻿quantax.model.BCS_Backflow
+==========================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: DetBackflow()
+.. autoclass:: BCS_Backflow()
    :members:
    :inherited-members:
 

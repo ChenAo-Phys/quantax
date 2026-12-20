@@ -1,9 +1,9 @@
-﻿quantax.model.PartialPair
-=========================
+﻿quantax.model.RestrictedDetBackflow
+===================================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: PartialPair()
+.. autoclass:: RestrictedDetBackflow()
    :members:
    :inherited-members:
 

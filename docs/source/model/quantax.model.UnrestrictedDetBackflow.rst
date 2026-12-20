@@ -1,9 +1,9 @@
-﻿quantax.model.GeneralJastrow
-============================
+﻿quantax.model.UnrestrictedDetBackflow
+=====================================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: GeneralJastrow()
+.. autoclass:: UnrestrictedDetBackflow()
    :members:
    :inherited-members:
 

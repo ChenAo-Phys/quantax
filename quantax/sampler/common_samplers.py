@@ -281,7 +281,7 @@ class ParticleHopUp(ParticleHop):
 
     Compared to `ParticleHop`, the update mode tells the state that only spin-up
     modes are changed, which allows more efficient low-rank updates in models
-    treating the two spin sectors separately (e.g. `~quantax.model.SingletPair`).
+    treating the two spin sectors separately (e.g. `~quantax.model.BCS`).
     As this sampler never moves spin-down fermions, it should be combined with
     other samplers, e.g. `ParticleHopDn` in a `~quantax.sampler.MixSampler`.
     """
@@ -305,7 +305,7 @@ class ParticleHopDn(ParticleHop):
 
     Compared to `ParticleHop`, the update mode tells the state that only spin-down
     modes are changed, which allows more efficient low-rank updates in models
-    treating the two spin sectors separately (e.g. `~quantax.model.SingletPair`).
+    treating the two spin sectors separately (e.g. `~quantax.model.BCS`).
     As this sampler never moves spin-up fermions, it should be combined with
     other samplers, e.g. `ParticleHopUp` in a `~quantax.sampler.MixSampler`.
     """

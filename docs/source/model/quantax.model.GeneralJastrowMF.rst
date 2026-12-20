@@ -1,9 +1,9 @@
-﻿quantax.model.PfBackflow
-========================
+﻿quantax.model.GeneralJastrowMF
+==============================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: PfBackflow()
+.. autoclass:: GeneralJastrowMF()
    :members:
    :inherited-members:
 

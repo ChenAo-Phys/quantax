@@ -4,6 +4,11 @@ import quantax as qtx
 import quantax.symmetry.common_symmetries as common_symmetries
 from quantax.sites import Sites
 
+# The tests compare single-precision results with exact references to the accuracy
+# of float32, as computed on CPU. GPU computes the matmuls and convolutions of float32
+# in TF32 by default, so the full precision is requested for it as well.
+jax.config.update("jax_default_matmul_precision", "highest")
+
 
 def _reset_globals():
     qtx.set_random_seed(42)
@@ -32,6 +37,15 @@ def reset_quantax_globals():
 
     # Teardown: Clean up again
     _reset_globals()
+
+
+@pytest.fixture
+def new_system():
+    """
+    Function that forgets the defined system and resets the global state of quantax,
+    as it is done between the tests, for a test that compares two systems.
+    """
+    return _reset_globals
 
 
 @pytest.fixture

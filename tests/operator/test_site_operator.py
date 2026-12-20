@@ -196,13 +196,36 @@ def test_pbc_wrap_has_unit_sign():
 
 def test_apbc_wrap_counts_boundary_crossings():
     Chain(4, boundary=-1, particle_type="spinless_fermion")
-    base = _strength(sigma_z(0))
+    base = _strength(annihilate(0))
     # Each crossing of the anti-periodic boundary flips the sign, e.g. site -1
     # addresses the last site with a flipped sign.
-    assert _index(sigma_z(-1)) == 3 and np.isclose(_strength(sigma_z(-1)), -base)
-    assert _index(sigma_z(4)) == 0 and np.isclose(_strength(sigma_z(4)), -base)
-    assert _index(sigma_z(8)) == 0 and np.isclose(_strength(sigma_z(8)), base)
-    assert _index(sigma_z(-4)) == 0 and np.isclose(_strength(sigma_z(-4)), -base)
+    assert _index(annihilate(-1)) == 3 and _strength(annihilate(-1)) == -base
+    assert _index(annihilate(4)) == 0 and _strength(annihilate(4)) == -base
+    assert _index(annihilate(8)) == 0 and _strength(annihilate(8)) == base
+    assert _index(annihilate(-4)) == 0 and _strength(annihilate(-4)) == -base
+
+
+def test_apbc_wrap_signs_of_all_operators():
+    # c_{x + L} = -c_x flips the creation and annihilation operators, and sigma_x
+    # made of them. The number operator and sigma_z are products c^dag c, with no
+    # sign. The strength stays a python float.
+    Chain(4, boundary=-1, particle_type="spinless_fermion")
+    for op, flips in [
+        (create, True),
+        (annihilate, True),
+        (sigma_x, True),
+        (number, False),
+        (sigma_z, False),
+    ]:
+        base = _strength(op(1))
+        for x, sign in [(5, -1), (-3, -1), (9, 1), (-7, 1)]:
+            wrapped = op(x)
+            assert _index(wrapped) == 1
+            assert _strength(wrapped) == (sign if flips else 1) * base
+            assert type(_strength(wrapped)) is float
+    # consistent with the product of the wrapped operators
+    assert np.array_equal(dense(create(5) @ annihilate(5)), dense(number(5)))
+    assert np.array_equal(dense(number(5)), dense(number(1)))
 
 
 def test_obc_wrap_gives_zero_strength():

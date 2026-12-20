@@ -4,7 +4,6 @@ from .common_symmetries import (
     Identity,
     Z2Inversion,
     SpinInverse,
-    ParticleHole,
     LinearTransform,
     Flip,
     Rotation,

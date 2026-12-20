@@ -4,11 +4,14 @@ from .fermion_mf import (
     GeneralDet,
     RestrictedDet,
     UnrestrictedDet,
-    MultiDet,
     GeneralPf,
-    SingletPair,
-    MultiPf,
-    PartialPair,
+    BCS,
 )
-from .jastrow import Jastrow, GeneralJastrow
-from .backflow import DetBackflow, PfBackflow
+from .jastrow import Jastrow, GeneralJastrowMF
+from .backflow import (
+    GeneralDetBackflow,
+    RestrictedDetBackflow,
+    UnrestrictedDetBackflow,
+    GeneralPfBackflow,
+    BCS_Backflow,
+)

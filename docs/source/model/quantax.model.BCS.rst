@@ -1,9 +1,9 @@
-﻿quantax.model.MultiPf
-=====================
+﻿quantax.model.BCS
+=================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: MultiPf()
+.. autoclass:: BCS()
    :members:
    :inherited-members:
 

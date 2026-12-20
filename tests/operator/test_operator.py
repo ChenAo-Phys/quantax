@@ -23,6 +23,7 @@ from quantax.operator import (
     Heisenberg,
     Hubbard,
     tJ,
+    nflips_filter,
 )
 from quantax.operator.operator import _get_conn_size, _chunk_and_ref
 from quantax.nn import RefModel, exp_by_log
@@ -181,6 +182,61 @@ def test_expression():
     assert repr(-(create_u(1) @ annihilate_d(2))) == "-1.0 c†₁ c₅"
 
 
+# --- complex strengths and the default dtype ---
+
+
+def test_complex_strength_requires_complex_default_dtype():
+    # a real default dtype can't hold the imaginary part, neither in the QuSpin
+    # matrix nor in the jax arrays of the strengths
+    Chain(4, boundary=1)  # default dtype is float32 from the conftest fixture
+    H = sigma_z(0) + 1j * sigma_x(1)
+    with pytest.raises(ValueError, match="set_default_dtype"):
+        H.todense()
+    with pytest.raises(ValueError, match="set_default_dtype"):
+        H.jax_op_list
+    with pytest.raises(ValueError, match="set_default_dtype"):
+        H.apply_update_mode_filter(nflips_filter)
+    # the same operator works after switching to a complex dtype
+    use_dtype(jnp.complex64)
+    assert np.allclose(dense(H), dense(sigma_z(0)) + 1j * dense(sigma_x(1)))
+    strengths = {t.opstr: t.strength for _, terms in H.jax_op_list for t in terms}
+    assert np.allclose(strengths["x"], 2j) and strengths["x"].dtype == jnp.complex64
+
+
+def test_real_valued_complex_strength_with_real_default_dtype():
+    # a strength of complex type without imaginary part, e.g. a product of two
+    # imaginary factors, is fine with a real default dtype
+    Chain(4, boundary=1)
+    H = 1j * (1j * sigma_x(1)) + (2 + 0j) * (sigma_z(0) @ sigma_z(2))
+    assert all(type(J) is complex for term in H.op_list for J in term.strength)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no discarded imaginary part
+        Hd = H.todense()
+        jax_op_list = H.jax_op_list
+    assert Hd.dtype == np.float32
+    assert np.allclose(Hd, 2 * dense(sigma_z(0) @ sigma_z(2)) - dense(sigma_x(1)))
+    strengths = {t.opstr: t.strength for _, terms in jax_op_list for t in terms}
+    assert all(J.dtype == jnp.float32 for J in strengths.values())
+    assert np.allclose(strengths["x"], -2.0) and np.allclose(strengths["zz"], 8.0)
+
+
+def test_rounding_errors_are_no_complex_strengths():
+    # multiplying and dividing by a complex number leaves imaginary parts of the
+    # size of rounding errors, which are dropped with a real default dtype
+    Chain(4, boundary=1)
+    z = 0.3 + 0.7j
+    H = sigma_z(0) @ sigma_z(1) + 0.37 * sigma_x(2)
+    Hz = (H * z) / z
+    assert any(J.imag != 0 for term in Hz.op_list for J in term.strength)
+    assert Hz.todense().dtype == np.float32
+    assert np.allclose(Hz.todense(), H.todense())
+    strengths = {t.opstr: t.strength for _, terms in Hz.jax_op_list for t in terms}
+    assert all(J.dtype == jnp.float32 for J in strengths.values())
+    # an imaginary part beyond rounding errors is still rejected
+    with pytest.raises(ValueError, match="set_default_dtype"):
+        (H * (1 + 1e-9j)).todense()
+
+
 # --- regressions for in-place operators (cache invalidation) ---
 
 
@@ -323,14 +379,20 @@ def _spin_ops():
     )
 
 
-def _spinful_ops():
+def _spinful_ops(boundary: int = -1, t: complex = 1.0, neighbor=1):
     # non-Hermitian terms check that s' and <s|O|s'> are not transposed
-    Chain(3, boundary=-1, particle_type=PT.spinful_fermion)
+    Chain(3, boundary=boundary, particle_type=PT.spinful_fermion)
     return (
-        Hubbard(U=4.0)
+        Hubbard(U=4.0, t=t, neighbor=neighbor)
         + 0.2 * (create_u(1) @ annihilate_d(2))
         + 0.3 * (sigma_x(0) @ sigma_y(2))
     )
+
+
+def _twisted_spinful_ops():
+    # the hoppings along a direction with the phase of a twist, which is conjugate
+    # for the two directions and for the two spins
+    return _spinful_ops(boundary=1, t=np.exp(0.7j / 3), neighbor=[[1]])
 
 
 def _spinful_no_double_occ_ops():
@@ -348,7 +410,10 @@ def _spinful_no_double_occ_ops():
     )
 
 
-@pytest.mark.parametrize("build", [_spin_ops, _spinful_ops, _spinful_no_double_occ_ops])
+@pytest.mark.parametrize(
+    "build",
+    [_spin_ops, _spinful_ops, _twisted_spinful_ops, _spinful_no_double_occ_ops],
+)
 def test_apply_matches_dense_matrix_elements(build):
     # The rows <s|O|s'> assembled from apply_diag / apply_off_diag over all basis
     # states s must reproduce the QuSpin matrix, including Jordan-Wigner signs of

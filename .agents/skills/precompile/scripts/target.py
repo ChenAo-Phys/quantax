@@ -103,7 +103,7 @@ sampler = qtx.sampler.SpinExchange(state, NSAMPLES)
 # ------------------------------------------------------------------------------
 assert sampler.nsamples == NSAMPLES  # MixSampler: the sum of the components'
 
-H = qtx.operator.Heisenberg(J=[1.0, 0.5], n_neighbor=[1, 2], msr=True)
+H = qtx.operator.Heisenberg(J=[1.0, 0.5], neighbor=[1, 2], msr=True)
 optimizer = qtx.optimizer.SR(state, H)
 
 for i in range(10):

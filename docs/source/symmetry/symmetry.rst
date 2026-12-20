@@ -26,7 +26,6 @@ Common symmetries
     Identity
     Z2Inversion
     SpinInverse
-    ParticleHole
     Translation
     TransND
     LinearTransform

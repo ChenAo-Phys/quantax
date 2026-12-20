@@ -49,6 +49,9 @@ For example,
     op1 = -create(0, 0)
     op2 = create(0, 4)
 
+The number operators are products :math:`c^† c`, so they carry no sign:
+``number(0, 4)`` is ``number(0, 0)``.
+
 
 .. autosummary::
     :toctree:
@@ -76,6 +79,48 @@ For example,
 
 Hamiltonians
 ---------------
+
+The bonds of the Hamiltonians are given by their ``neighbor`` arguments,
+either as neighbor shells or as directions. An int ``n`` is the n'th-nearest
+neighbors of `~quantax.sites.Sites.get_neighbor`, whose bonds have no direction,
+so their couplings must be real. A list of lattice vectors ``d``, e.g. ``[[1, 0]]``
+for a single one, is the bonds from each site to the site ``d`` cells away, which
+need a `~quantax.sites.Lattice` and allow complex hoppings: ``t`` on
+:math:`c_i^† c_j` from the site i to the site j, and its conjugate in the opposite
+direction.
+
+Twisted boundary conditions are such phases of the hoppings along the directions.
+A fermion taken once around an axis of :math:`L` cells picks up
+:math:`e^{i \theta}` if a hopping over one cell along the axis has the phase
+:math:`e^{i \theta / L}`, and the lattice keeps its translation symmetry. This
+needs a complex default data type.
+
+In `Hubbard` and `tJ`, spin-down fermions hop with the conjugate amplitudes, so
+they have the opposite twist :math:`-\theta`. The spin inversion and an inversion
+of the twisted axes then remain symmetries when followed by the complex
+conjugation, see the ``conj`` of `~quantax.symmetry.SpinInverse` and
+`~quantax.symmetry.Flip`.
+
+.. code-block:: python
+
+    import numpy as np
+    import jax.numpy as jnp
+    import quantax as qtx
+    from quantax.sites import Square
+    from quantax.operator import Hubbard
+
+    qtx.set_default_dtype(jnp.complex64)
+    lattice = Square(4, particle_type=qtx.PARTICLE_TYPE.spinful_fermion)
+
+    # the twists 0.5 and -0.2 of the two axes
+    theta = np.array([0.5, -0.2])
+    t = np.exp(1j * theta / 4)
+    H = Hubbard(U=8.0, t=t, neighbor=[[1, 0], [0, 1]])
+
+    # with real hoppings the directions are the same bonds as the neighbor shell
+    H1 = Hubbard(U=8.0, t=1.0, neighbor=1)
+    H2 = Hubbard(U=8.0, t=1.0, neighbor=[[1, 0], [0, 1]])
+
 
 .. autosummary::
     :toctree:
