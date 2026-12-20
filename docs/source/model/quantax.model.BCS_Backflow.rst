@@ -1,9 +1,9 @@
-﻿quantax.model.GeneralJastrow
-============================
+﻿quantax.model.BCS_Backflow
+==========================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: GeneralJastrow()
+.. autoclass:: BCS_Backflow()
    :members:
    :inherited-members:
 

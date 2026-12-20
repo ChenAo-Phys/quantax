@@ -1,9 +1,9 @@
-﻿quantax.model.PfBackflow
-========================
+﻿quantax.model.UnrestrictedDetBackflow
+=====================================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: PfBackflow()
+.. autoclass:: UnrestrictedDetBackflow()
    :members:
    :inherited-members:
 

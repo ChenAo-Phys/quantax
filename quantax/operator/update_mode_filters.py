@@ -61,7 +61,7 @@ def nflips_up_dn_filter(opstr: str, indices: Sequence[int]) -> dict[str, int]:
     in ``DIAGONAL_OPS``) acting on spin-up modes (index below ``Nsites``), and
     ``nflips_dn`` the ones acting on spin-down modes. The two keys are the update
     modes requested via ``required_update_modes`` by models whose low-rank updates
-    treat the two spin sectors separately (e.g. `~quantax.model.SingletPair`).
+    treat the two spin sectors separately (e.g. `~quantax.model.BCS`).
     This filter is only meaningful for spinful fermion systems.
 
     :param opstr:

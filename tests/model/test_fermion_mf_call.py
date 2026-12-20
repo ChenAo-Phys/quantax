@@ -12,7 +12,13 @@ import jax.numpy as jnp
 import pytest
 from quantax.sites import Chain
 from quantax.global_defs import PARTICLE_TYPE
-from quantax.model import GeneralDet, GeneralPf, SingletPair
+from quantax.model import (
+    GeneralDet,
+    RestrictedDet,
+    UnrestrictedDet,
+    GeneralPf,
+    BCS,
+)
 
 from _dtype import use_dtype
 from _fermion import pfaffian
@@ -59,7 +65,7 @@ def _translate_amplitudes(lattice, shift, occs, psi):
     return out
 
 
-@pytest.mark.parametrize("model_cls", [GeneralPf, SingletPair])
+@pytest.mark.parametrize("model_cls", [GeneralPf, BCS])
 def test_sublattice_state_is_translation_invariant(x64, model_cls):
     # Brute force on all 36 configurations of 2 + 2 fermions on 4 sites: the
     # mean-field state with a two-site sublattice is invariant under the translation
@@ -117,11 +123,43 @@ def test_fermion_amplitude_matches_formula(model_cls, x64):
     np.testing.assert_allclose(psi, expected, rtol=1e-10)
 
 
-def test_singletpair_matches_block_generalpf(x64):
+@pytest.mark.parametrize(
+    "restricted, Nparticles",
+    [(True, (2, 2)), (False, (3, 1))],
+    ids=["restricteddet", "unrestricteddet"],
+)
+def test_spin_resolved_det_matches_block_generaldet(x64, restricted, Nparticles):
+    # A spin-resolved determinant is the GeneralDet of the block-diagonal orbitals
+    # [[Uup, 0], [0, Udn]], with the same reordering sign. Complex orbitals tell a
+    # transpose from an adjoint, and unequal populations the two spins apart.
+    use_dtype(jnp.complex128)
+    L = 4
+    Chain(L, 1, PARTICLE_TYPE.spinful_fermion, Nparticles)
+    rng = np.random.default_rng(3)
+
+    def cplx(shape):
+        return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+
+    if restricted:
+        Uup = Udn = cplx((L, Nparticles[0]))
+        model = RestrictedDet(U=jnp.asarray(Uup))
+    else:
+        Uup, Udn = (cplx((L, n)) for n in Nparticles)
+        model = UnrestrictedDet(U=(jnp.asarray(Uup), jnp.asarray(Udn)))
+    Nup, Ndn = Nparticles
+    U_block = np.block([[Uup, np.zeros((L, Ndn))], [np.zeros((L, Nup)), Udn]])
+    spins = jnp.asarray(_spinful_sector_configs(L, Nup, Ndn))
+    psi = _amplitudes(model, spins)
+    expected = _amplitudes(GeneralDet(U=jnp.asarray(U_block)), spins)
+    np.testing.assert_allclose(psi, expected, rtol=1e-10)
+    assert np.abs(psi).min() > 1e-6
+
+
+def test_bcs_matches_block_generalpf(x64):
     r"""
-    The singlet pairing det(F[up, dn]) is the Pfaffian of [[0, F], [-F^T, 0]], since
+    The BCS pairing det(F[up, dn]) is the Pfaffian of [[0, F], [-F^T, 0]], since
     pf([[0, B], [-B^T, 0]]) = (-1)^{n(n-1)/2} det(B). This pins the reordering sign
-    of ``SingletPair``, which its low-rank updates must reproduce.
+    of ``BCS``, which its low-rank updates must reproduce.
     """
     use_dtype(jnp.complex128)
     L = 4
@@ -132,7 +170,7 @@ def test_singletpair_matches_block_generalpf(x64):
     F = rng.standard_normal((L, L)) + 1j * rng.standard_normal((L, L))
     Fpf = np.block([[np.zeros((L, L)), F], [-F.T, np.zeros((L, L))]])
 
-    psi_sp = _amplitudes(SingletPair(F=jnp.asarray(F)), spins)
+    psi_sp = _amplitudes(BCS(F=jnp.asarray(F)), spins)
     psi_pf = _amplitudes(GeneralPf(F=jnp.asarray(Fpf)), spins)
     np.testing.assert_allclose(psi_sp, psi_pf, rtol=1e-10)
 

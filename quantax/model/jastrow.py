@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Callable, Literal, overload
+from typing import Any, Callable, Literal, Sequence, overload
 import numpy as np
 from numpy.typing import NDArray
 import jax
@@ -7,43 +7,26 @@ import jax.numpy as jnp
 import jax.random as jr
 from jax.typing import DTypeLike
 import equinox as eqx
-from ..nn import RefModel, RawInputLayer, exp_by_log
-from ..symmetry import Translation
+from ..nn import RefModel, exp_by_log
+from ..symmetry import Translation, TransND
 from ..symmetry.symmetry import _permutation_sign
 from ..global_defs import get_lattice, get_sites, get_subkeys, PARTICLE_TYPE
 from ..utils import PsiArray, LogArray
-from .fermion_mf import MF_Internal, _standardize_sublattice
+from .fermion_mf import MF_Internal, _standardize_sublattice, _get_pair_indices
 
 
-def _get_jastrow_index(sublattice: Translation | None) -> NDArray[np.int32]:
+def _get_jastrow_index(sublattice: tuple[int, ...] | None) -> NDArray[np.int32]:
     """
     Map every entry of the ``Nmodes x Nmodes`` coupling matrix to a parameter index.
-    Entries related by the sublattice translation share the same index, so that the
-    reconstructed matrix is invariant under the sublattice translation. Without a
-    sublattice every entry is an independent parameter.
+    Entries related by a translation by a multiple of the sublattice sizes share the
+    same index, so that the reconstructed matrix is invariant under these
+    translations. Without a sublattice every entry is an independent parameter.
 
     For spinful fermions the spin-up and spin-down modes are given distinct channels, so
     intra-spin and inter-spin couplings are parametrized separately.
     """
-    sites = get_sites()
-    M = sites.Nmodes
-
-    if sublattice is None:
-        return np.arange(M * M, dtype=np.int32).reshape(M, M)
-
-    sub_coord = sublattice.get_sublattice_coord()
-    if sites.particle_type == PARTICLE_TYPE.spinful_fermion:
-        sub_dn = sub_coord.copy()
-        sub_dn[:, 0] += np.max(sub_coord[:, 0]) + 1
-        sub_coord = np.concatenate([sub_coord, sub_dn], axis=0)
-    sub_shape = np.max(sub_coord, axis=0) + 1
-
-    diff = (sub_coord[:, None, 1:] - sub_coord[None, :, 1:]) % sub_shape[1:]
-    c1 = np.repeat(sub_coord[:, None, :1], M, axis=1)
-    c2 = np.repeat(sub_coord[None, :, :1], M, axis=0)
-    diff = np.concatenate([c1, c2, diff], axis=-1)
-    _, index = np.unique(diff.reshape(M * M, -1), return_inverse=True, axis=0)
-    return index.astype(np.int32).reshape(M, M)
+    spinful = get_sites().particle_type == PARTICLE_TYPE.spinful_fermion
+    return _get_pair_indices(sublattice, 2 if spinful else 1)
 
 
 class Jastrow(eqx.Module):
@@ -64,24 +47,26 @@ class Jastrow(eqx.Module):
 
     With a real ``dtype`` the factor is real and positive, so it is usually combined with
     a reference state that provides the sign structure, e.g. through
-    `~quantax.model.GeneralJastrow`.
+    `~quantax.model.GeneralJastrowMF`.
     """
 
     W: jax.Array
-    sublattice: Translation | None
+    sublattice: tuple[int, ...] | None
     dtype: DTypeLike
     holomorphic: bool
 
     def __init__(
         self,
-        sublattice: Translation | tuple[int, ...] | None = None,
+        sublattice: Sequence[int] | None = None,
         dtype: DTypeLike = jnp.float32,
     ):
         r"""
         :param sublattice:
-            The translation symmetry under which the coupling matrix :math:`W` is
-            invariant, given as a `~quantax.symmetry.Translation` or a tuple of
-            sublattice sizes along each axis. ``None`` leaves every matrix entry free.
+            The sublattice sizes along each axis, e.g. ``(2, 2)`` for a 2x2
+            sublattice. The coupling matrix :math:`W` is invariant under the
+            translations by a multiple of these sizes, so one site along each axis
+            gives a translation invariant factor. ``None`` leaves every matrix
+            entry free.
 
         :param dtype:
             The data type of the parameters. A complex ``dtype`` gives a holomorphic
@@ -117,201 +102,176 @@ class Jastrow(eqx.Module):
         return exp_by_log(x)
 
 
-def _to_sub_term(x: jax.Array, sublattice: tuple[int, ...]) -> jax.Array:
-    remaining_dims = x.shape[1:]
-    x = x.reshape(get_lattice().shape[1:] + remaining_dims)
-    for axis, subl in enumerate(sublattice):
-        x = x.take(np.arange(subl), axis)
-    x = x.reshape(-1, *remaining_dims)
-    return x
+def _sublattice_symm(
+    sublattice: tuple[int, ...], subsector: int | Sequence[int]
+) -> Translation:
+    """
+    The translations of the whole lattice, of which the ones within one sublattice
+    cell are summed. The subsector ``q`` of an axis with the sublattice size ``s`` and
+    the length ``L`` is the sector ``q L / s`` of the translations of the lattice.
+    """
+    lattice = get_lattice()
+    if np.any(lattice.boundary == 0):
+        raise ValueError(
+            "The sublattice symmetrization needs periodic or anti-periodic "
+            "boundaries along all axes."
+        )
+    size = np.asarray(sublattice)
+    q = np.broadcast_to(np.asarray(subsector, dtype=np.int64), size.shape)
+    if np.any((q < 0) | (q >= size)):
+        raise ValueError(
+            f"The subsector {subsector} should be non-negative and smaller than the "
+            f"sublattice sizes {sublattice}."
+        )
+    sector = q * (np.asarray(lattice.shape[1:]) // size)
+    return TransND(tuple(int(x) for x in sector))
 
 
-def _get_sublattice_spins(
-    s: jax.Array, trans_symm: Translation | None, sublattice: tuple[int, ...] | None
-) -> jax.Array:
-    if trans_symm is None or sublattice is None:
-        return s[..., None, :]
-
-    perm = _to_sub_term(trans_symm._perm, sublattice)
-
-    Nmodes = trans_symm.Nmodes
-    batch = s.shape[:-1]
-    s = s.reshape(-1, Nmodes)
-    s_symm = s[:, perm]
-    s_symm = s_symm.reshape(*batch, -1, perm.shape[0], Nmodes)
-    s_symm = jnp.swapaxes(s_symm, -3, -2)
-    return s_symm.reshape(*batch, perm.shape[0], -1)
-
-
-def _sub_symmetrize(
-    x_sub: PsiArray,
-    s: jax.Array,
-    trans_symm: Translation | None,
-    sublattice: tuple[int, ...] | None,
-) -> PsiArray:
-    if trans_symm is None or sublattice is None:
-        return x_sub[0]
-
-    eigval = _to_sub_term(trans_symm.character, sublattice) / trans_symm.nsymm
-
-    if trans_symm.is_fermion:
-        perm = _to_sub_term(trans_symm._perm, sublattice)
-        perm_sign = _to_sub_term(trans_symm._perm_sign, sublattice)
-        sign = _permutation_sign(s, perm, perm_sign)
-        eigval *= sign
-
-    # as in `Symmetry.symmetrize`, a complex sector must not be cast to a real dtype
-    if trans_symm._real_character:
-        eigval = eigval.real.astype(x_sub.dtype)
-    else:
-        eigval = eigval.astype(jnp.promote_types(x_sub.dtype, jnp.complex64))
-    return (x_sub * eigval).sum()
-
-
-class _JastrowFermionLayer(RawInputLayer):
-    fermion_mf: RefModel
-    trans_symm: Translation | None
-    sublattice: tuple[int, ...] | None
-
-    def __init__(self, fermion_mf, trans_symm: Translation | None):
-        self.fermion_mf = fermion_mf
-        self.trans_symm = trans_symm
-        if hasattr(fermion_mf, "sublattice"):
-            if isinstance(fermion_mf.sublattice, Translation):
-                vectors = fermion_mf.sublattice.vectors
-                sublattice = [1] * get_lattice().ndim
-                for vec in vectors:
-                    if np.sum(vec != 0) != 1:
-                        raise ValueError(
-                            "Sublattice vectors must be along one axis for Jastrow layer."
-                        )
-                    else:
-                        axis = np.flatnonzero(vec)[0]
-                        sublattice[axis] = vec[axis].item()
-                sublattice = tuple(sublattice)
-            else:
-                sublattice = fermion_mf.sublattice
-        else:
-            sublattice = None
-
-        if sublattice is None and trans_symm is not None:
-            sublattice = get_lattice().shape[1:]
-        self.sublattice = sublattice
-
-    def get_sublattice_spins(self, s: jax.Array) -> jax.Array:
-        return _get_sublattice_spins(s, self.trans_symm, self.sublattice)
-
-    def sub_symmetrize(self, x_net: PsiArray, x_mf: PsiArray, s: jax.Array) -> PsiArray:
-        if self.trans_symm is None or self.sublattice is None:
-            return x_mf[0] * x_net.mean()
-
-        if x_net.size == 1:
-            # a scalar factor is taken as translation invariant, J_T(s) = J(s)
-            x_net = x_net.reshape(1)
-        else:
-            x_net = x_net.reshape(-1, *get_lattice().shape[1:]).mean(axis=0)
-            for axis, subl in enumerate(self.sublattice):
-                new_shape = x_net.shape[:axis] + (-1, subl) + x_net.shape[axis + 1 :]
-                x_net = x_net.reshape(new_shape)
-                x_net = x_net.mean(axis=axis)
-            x_net = x_net.flatten()
-        return _sub_symmetrize(x_mf * x_net, s, self.trans_symm, self.sublattice)
-
-    def __call__(self, x: PsiArray, s: jax.Array) -> PsiArray:
-        if x.size > 1:
-            x = x.reshape(-1, get_lattice().ncells).mean(axis=0)
-
-        s_symm = self.get_sublattice_spins(s)
-        x_mf = jax.vmap(self.fermion_mf)(s_symm)
-        return self.sub_symmetrize(x, x_mf, s)
-
-
-class GeneralJastrow(RefModel):
+class GeneralJastrowMF(RefModel):
     r"""
-    A reference state multiplied by a generalized (neural-network) Jastrow factor,
-    :math:`\psi(s) = J(s)\, \psi_\mathrm{mf}(s)`, where :math:`J(s)` is the output of an
-    arbitrary network ``net`` and :math:`\psi_\mathrm{mf}` is a reference state, usually
-    a fermionic mean-field wavefunction.
+    A fermionic mean-field state multiplied by a generalized (neural-network) Jastrow
+    factor. By default, the wavefunction is the product
+    :math:`\psi(n) = J(n)\, \psi_\mathrm{mf}(n)` of the output :math:`J(n)` of an
+    arbitrary network ``net`` and the mean-field state :math:`\psi_\mathrm{mf}`.
 
-    When ``trans_symm`` is given, the factor is translation-symmetrized as
-    :math:`\psi(s) = \sum_{T} \chi_T\, J_T(s)\, \psi_\mathrm{mf}(T s)`, where the sum runs
-    over the translations :math:`T`, :math:`\chi_T` are the corresponding characters, and
-    :math:`J_T(s)` is the network output associated with translation :math:`T`. If the
-    reference state defines a ``sublattice``, the sum is restricted to it accordingly.
+    With ``use_sublattice=True``, the mean-field state is invariant under the
+    translations by a multiple of its sublattice sizes, and the product is
+    symmetrized over the translations :math:`T_r` by the displacements :math:`r`
+    within one sublattice cell,
+
+    .. math::
+
+        \psi(n) = \frac{1}{N_\mathrm{sub}} \sum_r \chi_r\, J_r(n)\,
+        \psi_\mathrm{mf}(T_r n),
+
+    where :math:`N_\mathrm{sub}` is the product of the sublattice sizes,
+    :math:`\chi_r` are the characters of the subsector, :math:`J_r(n)` is the
+    network output associated with :math:`T_r`, and the fermion sign of the
+    translation is included in :math:`\psi_\mathrm{mf}(T_r n)`. A
+    translation-covariant factor :math:`J_r(n) = J_0(T_r n)` with :math:`J_0`
+    invariant under the translations by the sublattice sizes makes :math:`\psi` the
+    momentum projection of :math:`J_0 \psi_\mathrm{mf}`.
     """
 
     net: Callable[[jax.Array], PsiArray]
-    fermion_layer: _JastrowFermionLayer
+    fermion_mf: RefModel
     holomorphic: bool
-    trans_symm: Translation | None
-    sublattice: tuple[int, ...] | None
+    _symm: Translation | None
 
     def __init__(
         self,
         net: Callable[[jax.Array], PsiArray],
         fermion_mf: RefModel,
-        trans_symm: Translation | None = None,
+        use_sublattice: bool = False,
+        subsector: int | Sequence[int] = 0,
     ):
         r"""
         :param net:
-            The network producing the Jastrow factor :math:`J(s)`. To obtain a
-            translation-resolved factor :math:`J_T(s)`, build the network with
-            ``trans_symm=Identity()`` so that its output is not summed over translations.
-            A scalar output is used as :math:`J_T(s) = J(s)` for every translation,
-            which symmetrizes the product only if :math:`J` is translation invariant,
-            e.g. `~quantax.model.Jastrow` with ``sublattice=TransND()``.
+            The network producing the Jastrow factor. By default, its output is
+            one value :math:`J(n)`. With ``use_sublattice=True``, its output is the
+            :math:`N_\mathrm{sub}` values :math:`J_r(n)`, ordered as the
+            displacements :math:`r` in a C-order array of the sublattice shape,
+            e.g. an output of the shape ``sublattice``. The
+            channel mean of `~quantax.model.ResConv` built with
+            ``trans_symm=Identity()``, averaged over the cells related by the
+            translations by the sublattice sizes, is such an output.
 
         :param fermion_mf:
-            The reference state :math:`\psi_\mathrm{mf}(s)`, typically a fermionic
-            mean-field wavefunction. Its ``sublattice`` (if any) is reused to restrict
-            the symmetrization.
+            The mean-field state :math:`\psi_\mathrm{mf}(n)`, e.g. a fermionic
+            mean-field wavefunction. With ``use_sublattice=True`` it should have a
+            ``sublattice``, e.g. `~quantax.model.GeneralPf` and
+            `~quantax.model.BCS`.
 
-        :param trans_symm:
-            The translation symmetry used to symmetrize the product. ``None`` simply
-            multiplies the (mean) network output with the reference state.
+        :param use_sublattice:
+            Whether to symmetrize the product over the translations within one
+            sublattice cell of ``fermion_mf``, default to False. A sublattice of the
+            whole lattice sums over all translations. This needs periodic or
+            anti-periodic boundaries along all axes.
+
+        :param subsector:
+            The sector :math:`q` of the translations within one sublattice cell
+            along each axis, default to 0. Similar to the ``sector`` of
+            `~quantax.symmetry.Translation`, the subsector :math:`q` of an axis
+            with the sublattice size :math:`s` has the momentum
+            :math:`k = 2 \pi q / s`. Complex characters require a complex default
+            data type.
         """
-        if trans_symm is not None and isinstance(net, Jastrow):
-            # the scalar factor is shared by all translations, so W must be invariant
-            index = _get_jastrow_index(net.sublattice)
-            perm = np.asarray(trans_symm._perm)
-            if any((index[g][:, g] != index).any() for g in perm):
-                raise ValueError(
-                    "A `Jastrow` factor symmetrized by `trans_symm` must be translation"
-                    " invariant, e.g. `Jastrow(sublattice=TransND())`."
-                )
         self.net = net
-        self.fermion_layer = _JastrowFermionLayer(fermion_mf, trans_symm)
-        self.trans_symm = trans_symm
-        self.sublattice = self.fermion_layer.sublattice
+        self.fermion_mf = fermion_mf
+        if use_sublattice:
+            sublattice = getattr(fermion_mf, "sublattice", None)
+            if sublattice is None:
+                raise ValueError(
+                    "`use_sublattice=True` needs a `fermion_mf` with a sublattice, "
+                    f"e.g. `GeneralPf(sublattice={get_lattice().shape[1:]})` for the "
+                    "translations of the whole lattice."
+                )
+            self._symm = _sublattice_symm(sublattice, subsector)
+        else:
+            if np.any(np.asarray(subsector) != 0):
+                raise ValueError("`subsector` needs `use_sublattice=True`.")
+            self._symm = None
         net_holomorphic = getattr(net, "holomorphic", False)
         mf_holomorphic = getattr(fermion_mf, "holomorphic", False)
         self.holomorphic = net_holomorphic and mf_holomorphic
+
+    @property
+    def sublattice(self) -> tuple[int, ...] | None:
+        """The sublattice of ``fermion_mf``, None if it has none."""
+        return getattr(self.fermion_mf, "sublattice", None)
+
+    def _sub_terms(self, x: jax.Array) -> jax.Array:
+        """The entries of the translations within one sublattice cell."""
+        sublattice = self.sublattice
+        assert sublattice is not None
+        x = x.reshape(*get_lattice().shape[1:], *x.shape[1:])
+        x = x[tuple(slice(n) for n in sublattice)]
+        return x.reshape(-1, *x.shape[len(sublattice) :])
 
     def __call__(self, s: jax.Array) -> PsiArray:
         """
         Evaluate the wavefunction on a given configuration.
         """
-        x = self.net(s)
-        return self.fermion_layer(x, s)
+        x_net = self.net(s)
+        x_mf = jax.vmap(self.fermion_mf)(self.get_sublattice_spins(s))
+        return self.sub_symmetrize(x_net, x_mf, s)
 
-    @property
-    def fermion_mf(self) -> RefModel:
-        """The reference state :math:`\\psi_\\mathrm{mf}`."""
-        return self.fermion_layer.fermion_mf
-
-    def get_sublattice_spins(self, x: jax.Array) -> jax.Array:
+    def get_sublattice_spins(self, s: jax.Array) -> jax.Array:
         """
-        Return the configurations translated over the sublattice, one per translation
-        kept in the symmetrization.
+        Return the configurations :math:`T_r s` translated within one sublattice
+        cell, or ``s[None]`` without the sublattice.
         """
-        return self.fermion_layer.get_sublattice_spins(x)
+        if self._symm is None:
+            return s[None]
+        return s[self._sub_terms(self._symm._perm)]
 
     def sub_symmetrize(self, x_net: PsiArray, x_mf: PsiArray, s: jax.Array) -> PsiArray:
         """
-        Combine the network output ``x_net`` with the reference amplitudes ``x_mf``
-        evaluated on the translated configurations into the symmetrized wavefunction.
+        Combine the network output ``x_net`` with the mean-field amplitudes ``x_mf``
+        of the configurations given by `get_sublattice_spins` into the wavefunction.
         """
-        return self.fermion_layer.sub_symmetrize(x_net, x_mf, s)
+        nterms = x_mf.shape[0]
+        if x_net.size != nterms:
+            raise ValueError(
+                f"Expected the network output of size {nterms}, got the shape "
+                f"{x_net.shape}."
+            )
+        if self._symm is None:
+            return x_mf[0] * x_net.reshape(())
+
+        eigval = self._sub_terms(self._symm.character) / nterms
+        if self._symm.is_fermion:
+            perm = self._sub_terms(self._symm._perm)
+            perm_sign = self._sub_terms(self._symm._perm_sign)
+            eigval *= _permutation_sign(s, perm, perm_sign)
+
+        x = x_mf * x_net.reshape(-1)
+        # as in `Symmetry.symmetrize`, a complex sector must not be cast to a real dtype
+        if self._symm._real_character:
+            eigval = eigval.real.astype(x.dtype)
+        else:
+            eigval = eigval.astype(jnp.promote_types(x.dtype, jnp.complex64))
+        return (x * eigval).sum()
 
     def init_internal(self, s: jax.Array) -> tuple[PsiArray, MF_Internal]:
         """
@@ -360,13 +320,11 @@ class GeneralJastrow(RefModel):
     ) -> PsiArray | tuple[PsiArray, MF_Internal]:
         """
         Accelerated forward pass through local updates and internal quantities.
-        The reference state is updated through its own ``ref_forward`` while the network
-        factor is recomputed from scratch. See `~quantax.nn.RefModel` for details.
+        The mean-field states are updated through their own ``ref_forward`` while the
+        network factor is recomputed from scratch. See `~quantax.nn.RefModel` for
+        details.
         """
         x_net = self.net(s)
-        if x_net.size > 1:
-            x_net = x_net.reshape(-1, get_lattice().ncells).mean(axis=0)
-
         s_symm = self.get_sublattice_spins(s)
         s_old = self.get_sublattice_spins(s_old)
         fn_vmap = eqx.filter_vmap(
@@ -374,9 +332,7 @@ class GeneralJastrow(RefModel):
         )
         if return_update:
             x_mf, internal = fn_vmap(s_symm, s_old, update_mode, internal, True)
-            psi = self.sub_symmetrize(x_net, x_mf, s)
-            return psi, internal
+            return self.sub_symmetrize(x_net, x_mf, s), internal
         else:
             x_mf = fn_vmap(s_symm, s_old, update_mode, internal, False)
-            psi = self.sub_symmetrize(x_net, x_mf, s)
-            return psi
+            return self.sub_symmetrize(x_net, x_mf, s)

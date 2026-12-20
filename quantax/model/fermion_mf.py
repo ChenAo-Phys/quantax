@@ -1,5 +1,6 @@
 from __future__ import annotations
-from typing import NamedTuple, Any, Literal, overload
+import math
+from typing import NamedTuple, Any, Literal, Sequence, overload
 import numpy as np
 from numpy.typing import NDArray
 import jax
@@ -10,72 +11,61 @@ import lrux
 import fermix
 from ..global_defs import (
     get_sites,
+    get_lattice,
     get_subkeys,
     get_default_dtype,
     PARTICLE_TYPE,
 )
 from ..sites import Lattice
-from ..symmetry import Translation
 from ..nn import RefModel, fermion_idx, changed_inds, permute_sign, fermion_inverse_sign
 from ..utils import array_set, LogArray
 
 
-def _standardize_sublattice(
-    sublattice: Translation | tuple[int, ...] | None,
-) -> Translation | None:
-    if isinstance(sublattice, Translation):
-        return sublattice
-    elif isinstance(sublattice, tuple):
-        vectors = np.diag(sublattice)
-        return Translation(vectors)
-    elif sublattice is None:
+def _standardize_sublattice(sublattice: Sequence[int] | None) -> tuple[int, ...] | None:
+    """
+    The sublattice sizes along each axis as a tuple, e.g. (2, 2) for a 2x2 sublattice.
+    A size should divide the extent of the lattice along its axis, and be the full
+    extent along an axis with an open boundary, which has no translations.
+    """
+    if sublattice is None:
         return None
-    else:
-        raise ValueError("Invalid sublattice type.")
+    lattice = get_lattice()
+    if not isinstance(sublattice, Sequence) or len(sublattice) != lattice.ndim:
+        raise ValueError(
+            "`sublattice` should be a sequence of the sublattice sizes along each "
+            f"axis, e.g. {(2,) * lattice.ndim}, got {sublattice}."
+        )
+    sublattice = tuple(int(n) for n in sublattice)
+    for n, extent, boundary in zip(sublattice, lattice.shape[1:], lattice.boundary):
+        if n <= 0 or extent % n != 0:
+            raise ValueError(
+                f"The sublattice {sublattice} should divide the lattice shape "
+                f"{lattice.shape[1:]}."
+            )
+        if boundary == 0 and n != extent:
+            raise ValueError(
+                f"The sublattice {sublattice} should span the full extent of the "
+                "lattice along the axes with open boundaries."
+            )
+    return sublattice
 
 
-def _get_boundary_sign(sublattice: Translation | None) -> NDArray[np.int8] | None:
+def _init_std(n: int) -> float:
+    r"""
+    The standard deviation :math:`\sqrt{e / n}` of the random default entries, which
+    makes the determinant or Pfaffian of ``n`` particles of order 1. For independent
+    entries of variance :math:`\sigma^2`, Stirling's formula gives
+    :math:`E[\det^2] = n!\, \sigma^{2n} \approx \sqrt{2 \pi n}\, (n \sigma^2 / e)^n`
+    for an ``n x n`` matrix, and
+    :math:`E[\mathrm{pf}^2] = (n-1)!!\, \sigma^n \approx \sqrt{2}\, (n \sigma^2 / e)^{n/2}`
+    for an antisymmetric one.
     """
-    Boundary signs ``B[i, j] = prod_a b_a ** (x_i^a < x_j^a)`` of all pairs of
-    fermionic modes, with the boundary condition ``b_a`` and the cell coordinates
-    ``x^a`` of the axis ``a``. A translation maps the pairing c_i^† c_j^† to the one
-    of the translated sites times the boundary signs of both operators, so a pairing
-    matrix shared over a sublattice is ``B[i, j]`` times a function of the
-    displacement. None if all signs are 1, or without a sublattice.
-    """
-    sites = get_sites()
-    if sublattice is None or not isinstance(sites, Lattice):
-        return None
-    if not np.any(sites.boundary == -1):
-        return None
-    sign = np.ones((sites.Nsites, sites.Nsites), dtype=np.int8)
-    for x, b in zip(sites.xyz_from_index[:, 1:].T, sites.boundary):
-        if b == -1:
-            sign[x[:, None] < x[None, :]] *= -1
-    return sign
-
-
-def _apply_sign(F: jax.Array, sign: NDArray[np.int8] | None) -> jax.Array:
-    """Multiplies a pairing matrix by its boundary signs, which are their own inverse."""
-    if sign is None:
-        return F
-    return F * jnp.asarray(sign, dtype=F.dtype)
-
-
-def _fold_pairing(F: jax.Array, index: NDArray) -> jax.Array:
-    """
-    The parameters of a full pairing matrix shared over a sublattice: the entry of
-    the last pair of each parameter. A scatter sets the same values on CPU, but the
-    order of repeated indices is undefined on GPU.
-    """
-    index = index.ravel()
-    _, last = np.unique(index[::-1], return_index=True)
-    return F.reshape(-1)[index.size - 1 - last]
+    return math.sqrt(math.e / max(n, 1))
 
 
 class MF_Internal(NamedTuple):
     idx: jax.Array | tuple[jax.Array, jax.Array]
-    inv: jax.Array | lrux.DetCarrier | lrux.PfCarrier
+    inv: jax.Array | tuple[jax.Array, jax.Array] | lrux.DetCarrier | lrux.PfCarrier
     psi: LogArray
 
 
@@ -93,47 +83,6 @@ def _check_dtype(
     holomorphic = is_dtype_cpl and is_comp_cpl
     real_to_cpl = is_comp_cpl and not is_dtype_cpl
     return dtype, out_dtype, holomorphic, real_to_cpl
-
-
-def _init_spinless_orbs(out_dtype: DTypeLike) -> jax.Array:
-    sites = get_sites()
-    if isinstance(sites, Lattice):
-        is_comp_cpl = jnp.issubdtype(out_dtype, jnp.complexfloating)
-        use_real = not is_comp_cpl
-        orbitals = sites.orbitals(use_real)
-        orbitals = jnp.asarray(orbitals, dtype=out_dtype)
-        return orbitals
-    else:
-        shape = (sites.Nsites, sites.Nsites)
-        orbitals = jr.normal(get_subkeys(), shape, out_dtype)
-        return orbitals
-
-
-def _init_det_orbs(out_dtype: DTypeLike) -> jax.Array:
-    """
-    Fermi-sea orbital matrix U of shape (Nfmodes, Ntotal). For spinful systems the
-    orbitals are block-diagonal in spin, with the spin-up and spin-down columns
-    filled from the lowest-energy spinless orbitals.
-    """
-    sites = get_sites()
-    if not sites.is_spinful:
-        return _init_spinless_orbs(out_dtype)[:, : sites.Ntotal]
-
-    Nparticles = sites.Nparticles
-    if Nparticles is None:
-        raise ValueError("Determinant should have a fixed amount of particles.")
-    if isinstance(Nparticles, int):
-        Nhalf = Nparticles // 2
-        Nup, Ndn = Nhalf, Nparticles - Nhalf
-    else:
-        Nup, Ndn = Nparticles
-
-    U = _init_spinless_orbs(out_dtype)
-    Uup = U[:, :Nup]
-    Udn = U[:, :Ndn]
-    zeros_up = jnp.zeros((Uup.shape[0], Udn.shape[1]), dtype=U.dtype)
-    zeros_dn = jnp.zeros((Udn.shape[0], Uup.shape[1]), dtype=U.dtype)
-    return jnp.block([[Uup, zeros_up], [zeros_dn, Udn]])
 
 
 def _to_comp_mat(x: jax.Array, out_dtype: DTypeLike) -> jax.Array:
@@ -166,6 +115,41 @@ def _inverse_sign_ratio(s: jax.Array, s_old: jax.Array) -> jax.Array | int:
     return fermion_inverse_sign(s) * fermion_inverse_sign(s_old)
 
 
+def _spin_changed_inds(
+    s: jax.Array, s_old: jax.Array, update_mode: dict[str, Any]
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """
+    The sites of the annihilated and of the created spin-up fermions, followed by
+    those of the spin-down fermions, for the models that update the two spin sectors
+    separately. The update modes are ``("nflips",)`` for spin systems and
+    ``("nflips_up", "nflips_dn")`` for spinful fermions. They are upper bounds of the
+    numbers of flips, and the unused hop slots hold the out-of-range fill ``Nsites``.
+    """
+    sites = get_sites()
+    if sites.particle_type == PARTICLE_TYPE.spinful_fermion:
+        nhops_up = update_mode["nflips_up"] // 2
+        nhops_dn = update_mode["nflips_dn"] // 2
+    else:
+        # A spin flip moves a fermion between the two sectors of the same site,
+        # so nflips spin flips give nflips/2 hops in each sector.
+        nhops_up = nhops_dn = update_mode["nflips"] // 2
+
+    idx_ann, idx_cre = changed_inds(s, s_old, nhops_up + nhops_dn)
+
+    # Partition the changed modes into sectors by value, not by position:
+    # the update modes are upper bounds, so unused slots carry the fill
+    # ``2 * Nsites`` and the sector boundary is not at a fixed position.
+    # Out-of-sector entries map to the out-of-range fill ``Nsites``, making
+    # them no-ops downstream. Up entries sort first, so they stay ascending
+    # without a sort; down entries need one to push the fills to the back.
+    N = sites.Nsites
+    idx_ann_up = jnp.where(idx_ann < N, idx_ann, N)[:nhops_up]
+    idx_cre_up = jnp.where(idx_cre < N, idx_cre, N)[:nhops_up]
+    idx_ann_dn = jnp.sort(jnp.where(idx_ann >= N, idx_ann - N, N))[:nhops_dn]
+    idx_cre_dn = jnp.sort(jnp.where(idx_cre >= N, idx_cre - N, N))[:nhops_dn]
+    return idx_ann_up, idx_cre_up, idx_ann_dn, idx_cre_dn
+
+
 class GeneralDet(RefModel):
     r"""
     General determinant wavefunction :math:`\psi(n) = \mathrm{det}(n \star U)`.
@@ -186,7 +170,9 @@ class GeneralDet(RefModel):
         Initialize the GeneralDet model.
 
         :param U:
-            The orbital matrix. If None, it will be initialized as a Fermi sea.
+            The orbital matrix of shape (Nfmodes, Ntotal). If None, its entries are
+            drawn from a normal distribution with the standard deviation
+            :math:`\\sqrt{e / N_\\mathrm{total}}`, so that the determinant is of order 1.
 
         :param dtype:
             The data type for orbital parameters.
@@ -203,13 +189,13 @@ class GeneralDet(RefModel):
             U, dtype, out_dtype
         )
 
+        shape = (sites.Nfmodes, sites.Ntotal)
         if U is None:
-            U = _init_det_orbs(self.out_dtype)
-            U += jr.normal(get_subkeys(), U.shape, U.dtype) * jnp.std(U) * 0.1
-        else:
-            shape = (sites.Nfmodes, sites.Ntotal)
-            if U.shape != shape:
-                raise ValueError(f"Expected U to have shape {shape}, but got {U.shape}")
+            U = jr.normal(get_subkeys(), shape, self.out_dtype) * _init_std(
+                sites.Ntotal
+            )
+        elif U.shape != shape:
+            raise ValueError(f"Expected U to have shape {shape}, but got {U.shape}")
 
         if real_to_cpl:
             U = jnp.stack([jnp.real(U), jnp.imag(U)], axis=0)
@@ -309,59 +295,359 @@ class GeneralDet(RefModel):
             return psi
 
 
-def _init_paired_orbs(out_dtype: DTypeLike, f: jax.Array | None = None) -> jax.Array:
-    U1 = _init_spinless_orbs(out_dtype)
-    if jnp.issubdtype(out_dtype, jnp.complexfloating):
-        U2 = U1.conj()
-    else:
-        U2 = U1
-
-    if f is None:
-        f = jnp.ones(U1.shape[1], dtype=out_dtype)
-    return jnp.einsum("ia,a,ja->ij", U1, f, U2)
-
-
-def _init_pf_orbs(out_dtype: DTypeLike) -> jax.Array:
+class _SpinDet(RefModel):
+    r"""
+    The product of a determinant of the spin-up fermions and one of the spin-down
+    fermions, :math:`\psi(n) = \mathrm{det}(n_\uparrow \star U_\uparrow)
+    \mathrm{det}(n_\downarrow \star U_\downarrow)`. The subclasses hold the
+    parameters and give the orbitals of the two spins as ``_spin_orbitals``.
     """
-    Paired Fermi-sea antisymmetric matrix F of shape (Nfmodes, Nfmodes). For spinful
-    systems F is built from paired orbitals in the spin block-antisymmetric form plus
-    small symmetry-breaking noise; for spinless systems it is a random antisymmetric
-    matrix.
+
+    @property
+    def _spin_orbitals(self) -> tuple[jax.Array, jax.Array]:
+        """The orbital matrices of the spin-up and spin-down fermions."""
+        raise NotImplementedError
+
+    def __call__(self, s: jax.Array) -> LogArray:
+        """
+        Evaluate the wavefunction on given input configurations.
+        """
+        idx_up, idx_dn = fermion_idx(s, separate_spins=True)
+        Uup, Udn = self._spin_orbitals
+        sign_up, logabs_up = fermix.slogdet(Uup[idx_up, :])
+        sign_dn, logabs_dn = fermix.slogdet(Udn[idx_dn, :])
+        psi = LogArray(sign_up, logabs_up) * LogArray(sign_dn, logabs_dn)
+        return psi * fermion_inverse_sign(s)
+
+    def init_internal(self, s: jax.Array) -> tuple[LogArray, MF_Internal]:
+        """
+        Return wavefunction and internal values for given input configurations.
+        See `~quantax.nn.RefModel` for details.
+        """
+        idx_up, idx_dn = fermion_idx(s, separate_spins=True)
+        Uup, Udn = self._spin_orbitals
+        orbs_up = Uup[idx_up, :]
+        orbs_dn = Udn[idx_dn, :]
+        inv = (jnp.linalg.inv(orbs_up), jnp.linalg.inv(orbs_dn))
+        sign_up, logabs_up = fermix.slogdet(orbs_up)
+        sign_dn, logabs_dn = fermix.slogdet(orbs_dn)
+        psi = LogArray(sign_up, logabs_up) * LogArray(sign_dn, logabs_dn)
+        psi = psi * fermion_inverse_sign(s)
+        return psi, MF_Internal((idx_up, idx_dn), inv, psi)
+
+    @property
+    def required_update_modes(self) -> tuple[str, ...]:
+        """
+        The required update modes for accelerated ref_forward pass.
+        ``("nflips",)`` for spin systems, and ``("nflips_up", "nflips_dn")`` for
+        spinful fermions, where the numbers of flipped spin-up and spin-down modes
+        are needed separately to update the two determinants.
+        """
+        if get_sites().particle_type == PARTICLE_TYPE.spinful_fermion:
+            return ("nflips_up", "nflips_dn")
+        return ("nflips",)
+
+    @overload
+    def ref_forward(
+        self,
+        s: jax.Array,
+        s_old: jax.Array,
+        update_mode: dict[str, Any],
+        internal: MF_Internal,
+        return_update: Literal[False] = False,
+    ) -> LogArray: ...
+
+    @overload
+    def ref_forward(
+        self,
+        s: jax.Array,
+        s_old: jax.Array,
+        update_mode: dict[str, Any],
+        internal: MF_Internal,
+        return_update: Literal[True],
+    ) -> tuple[LogArray, MF_Internal]: ...
+
+    def ref_forward(
+        self,
+        s: jax.Array,
+        s_old: jax.Array,
+        update_mode: dict[str, Any],
+        internal: MF_Internal,
+        return_update: bool = False,
+    ) -> LogArray | tuple[LogArray, MF_Internal]:
+        """
+        Accelerated forward pass through local updates and internal quantities.
+        See `~quantax.nn.RefModel` for details.
+
+        The hoppings of each spin are row updates of its determinant, as in
+        `~quantax.model.GeneralDet`. The update modes are treated as upper bounds of
+        the number of flips, and unused hop slots are no-ops.
+        """
+        if not isinstance(internal.idx, tuple):
+            raise ValueError
+        if not isinstance(internal.inv, tuple):
+            raise ValueError
+
+        idx_ann_up, idx_cre_up, idx_ann_dn, idx_cre_dn = _spin_changed_inds(
+            s, s_old, update_mode
+        )
+        psi = internal.psi
+        idx_new, inv_new = [], []
+        for U, idx, inv, idx_ann, idx_cre in zip(
+            self._spin_orbitals,
+            internal.idx,
+            internal.inv,
+            (idx_ann_up, idx_ann_dn),
+            (idx_cre_up, idx_cre_dn),
+        ):
+            sign = permute_sign(idx, idx_ann, idx_cre)
+            row_update = U[idx_cre] - U[idx_ann]
+            row_update_idx = _occupied_positions(idx, idx_ann)
+            if return_update:
+                idx = idx.at[row_update_idx].set(idx_cre)
+                ratio, inv = lrux.det_lru(inv, row_update.T, row_update_idx, True)
+            else:
+                ratio = lrux.det_lru(inv, row_update.T, row_update_idx, False)
+            psi = psi * (ratio * sign)
+            idx_new.append(idx)
+            inv_new.append(inv)
+
+        if return_update:
+            internal = MF_Internal(
+                (idx_new[0], idx_new[1]), (inv_new[0], inv_new[1]), psi
+            )
+            return psi, internal
+        else:
+            return psi
+
+
+class RestrictedDet(_SpinDet):
+    r"""
+    Restricted determinant wavefunction
+    :math:`\psi(n) = \mathrm{det}(n_\uparrow \star U) \mathrm{det}(n_\downarrow \star U)`.
+    Only works for spinful systems with equal number of spin-up and spin-down particles.
     """
-    sites = get_sites()
-    M = sites.Nfmodes
-    if sites.is_spinful:
-        F = _init_paired_orbs(out_dtype)
-        zeros = jnp.zeros_like(F)
-        F = jnp.block([[zeros, F], [-F.T, zeros]])
-        F += jr.normal(get_subkeys(), F.shape, F.dtype) * jnp.std(F) * 0.1
-    else:
-        F = jr.normal(get_subkeys(), (M, M), out_dtype)
-    return (F - F.T) / 2
+
+    U: jax.Array
+    dtype: DTypeLike
+    out_dtype: DTypeLike
+    holomorphic: bool
+
+    def __init__(
+        self,
+        U: jax.Array | None = None,
+        dtype: DTypeLike | None = None,
+        out_dtype: DTypeLike | None = None,
+    ):
+        """
+        Initialize the RestrictedDet model.
+
+        :param U:
+            The orbital matrix of shape (Nsites, Nup). If None, its entries are
+            drawn from a normal distribution with the standard deviation
+            :math:`\\sqrt{e / N_\\uparrow}`, so that the determinants are of order 1.
+
+        :param dtype:
+            The data type for orbital parameters.
+
+        :param out_dtype:
+            The data type for computations and outputs. When dtype is real and out_dtype is complex,
+            U stores the real and imaginary parts using real numbers.
+        """
+        sites = get_sites()
+        if not sites.is_spinful:
+            raise ValueError("RestrictedDet only works for spinful systems.")
+
+        Nparticles = sites.Nparticles
+        if (not isinstance(Nparticles, tuple)) or Nparticles[0] != Nparticles[1]:
+            raise ValueError(
+                "RestrictedDet only works for equal number of spin-up and spin-down "
+                f"particles. Got Nparticles={Nparticles}."
+            )
+        Nup = Nparticles[0]
+
+        self.dtype, self.out_dtype, self.holomorphic, real_to_cpl = _check_dtype(
+            U, dtype, out_dtype
+        )
+
+        shape = (sites.Nsites, Nup)
+        if U is None:
+            U = jr.normal(get_subkeys(), shape, self.out_dtype) * _init_std(Nup)
+        elif U.shape != shape:
+            raise ValueError(f"Expected U to have shape {shape}, but got {U.shape}")
+
+        if real_to_cpl:
+            U = jnp.stack([jnp.real(U), jnp.imag(U)], axis=0)
+        self.U = U.astype(self.dtype)
+
+    @property
+    def U_full(self) -> jax.Array:
+        """
+        Returns the full orbital matrix U.
+        """
+        return _to_comp_mat(self.U, self.out_dtype)
+
+    @property
+    def _spin_orbitals(self) -> tuple[jax.Array, jax.Array]:
+        U = self.U_full
+        return U, U
 
 
-def _get_pfaffian_indices(sublattice: Translation | None) -> NDArray[np.int32]:
-    sites = get_sites()
-    M = sites.Nfmodes
+class UnrestrictedDet(_SpinDet):
+    r"""
+    Unrestricted determinant wavefunction
+    :math:`\psi(n) = \mathrm{det}(n_\uparrow \star U_\uparrow)
+    \mathrm{det}(n_\downarrow \star U_\downarrow)`.
+    Only works for spinful systems with specified number of spin-up and spin-down particles
+    """
 
+    U: tuple[jax.Array, jax.Array]
+    dtype: DTypeLike
+    out_dtype: DTypeLike
+    holomorphic: bool
+
+    def __init__(
+        self,
+        U: tuple[jax.Array, jax.Array] | None = None,
+        dtype: DTypeLike | None = None,
+        out_dtype: DTypeLike | None = None,
+    ):
+        """
+        Initialize the UnrestrictedDet model.
+
+        :param U:
+            A tuple ``(Uup, Udn)`` of the spin-up and spin-down orbital matrices, of
+            shapes (Nsites, Nup) and (Nsites, Ndown). If None, their entries are
+            drawn from normal distributions with the standard deviations
+            :math:`\\sqrt{e / N_\\uparrow}` and :math:`\\sqrt{e / N_\\downarrow}`, so
+            that the determinants are of order 1.
+
+        :param dtype:
+            The data type for orbital parameters. By default the one of ``Uup``.
+
+        :param out_dtype:
+            The data type for computations and outputs. When dtype is real and out_dtype is complex,
+            U stores the real and imaginary parts using real numbers.
+        """
+        sites = get_sites()
+        if not sites.is_spinful:
+            raise ValueError("UnrestrictedDet only works for spinful systems.")
+
+        if not isinstance(sites.Nparticles, tuple):
+            raise ValueError(
+                "UnrestrictedDet requires specified spin-up and spin-down particle numbers."
+            )
+        Nup, Ndn = sites.Nparticles
+
+        self.dtype, self.out_dtype, self.holomorphic, real_to_cpl = _check_dtype(
+            None if U is None else U[0], dtype, out_dtype
+        )
+
+        shape_up = (sites.Nsites, Nup)
+        shape_dn = (sites.Nsites, Ndn)
+        if U is None:
+            Uup = jr.normal(get_subkeys(), shape_up, self.out_dtype) * _init_std(Nup)
+            Udn = jr.normal(get_subkeys(), shape_dn, self.out_dtype) * _init_std(Ndn)
+        else:
+            Uup, Udn = U
+            if Uup.shape != shape_up:
+                raise ValueError(f"Expected Uup shape {shape_up}, but got {Uup.shape}")
+            if Udn.shape != shape_dn:
+                raise ValueError(f"Expected Udn shape {shape_dn}, but got {Udn.shape}")
+
+        if real_to_cpl:
+            Uup = jnp.stack([jnp.real(Uup), jnp.imag(Uup)], axis=0)
+            Udn = jnp.stack([jnp.real(Udn), jnp.imag(Udn)], axis=0)
+        Uup = Uup.astype(self.dtype)
+        Udn = Udn.astype(self.dtype)
+        self.U = (Uup, Udn)
+
+    @property
+    def U_full(self) -> tuple[jax.Array, jax.Array]:
+        """
+        Returns the full orbital matrices ``(Uup, Udn)``.
+        """
+        Uup = _to_comp_mat(self.U[0], self.out_dtype)
+        Udn = _to_comp_mat(self.U[1], self.out_dtype)
+        return Uup, Udn
+
+    @property
+    def _spin_orbitals(self) -> tuple[jax.Array, jax.Array]:
+        return self.U_full
+
+
+def _get_pair_indices(
+    sublattice: tuple[int, ...] | None, nspins: int = 1
+) -> NDArray[np.int32]:
+    """
+    The index of the parameter of each pair of modes, of shape (M, M) for
+    ``M = nspins * Nsites`` modes ordered as ``nspins`` copies of the sites. Without
+    a sublattice every pair has its own parameter. With a sublattice, the pairs
+    related by a translation by a multiple of the sublattice sizes along each axis
+    share one: a site is labelled by its position in its sublattice cell, including
+    the site in the unit cell and the spin, and a pair by the labels of its two sites
+    and the displacement between their sublattice cells.
+    """
+    M = nspins * get_sites().Nsites
     if sublattice is None:
-        index = np.arange(M * M, dtype=np.int32).reshape(M, M)
-    else:
-        sub_coord = sublattice.get_sublattice_coord()
-        if sites.is_spinful:
-            sub_dn = sub_coord.copy()
-            sub_dn[:, 0] += np.max(sub_coord[:, 0]) + 1
-            sub_coord = np.concatenate([sub_coord, sub_dn], axis=0)
-        sub_shape = np.max(sub_coord, axis=0) + 1
+        return np.arange(M * M, dtype=np.int32).reshape(M, M)
 
-        diff = (sub_coord[:, None, 1:] - sub_coord[None, :, 1:]) % sub_shape[1:]
-        c1 = np.repeat(sub_coord[:, None, :1], M, axis=1)
-        c2 = np.repeat(sub_coord[None, :, :1], M, axis=0)
-        diff = np.concatenate([c1, c2, diff], axis=-1)
-        _, index = np.unique(diff.reshape(M * M, -1), return_inverse=True, axis=0)
-        index = index.astype(np.int32).reshape(M, M)
+    lattice = get_lattice()
+    sub = np.asarray(sublattice)
+    cell, position = np.divmod(lattice.xyz_from_index[:, 1:], sub)
+    label = np.ravel_multi_index(tuple(position.T), sublattice)
+    label += lattice.xyz_from_index[:, 0] * sub.prod()
+    nlabels = lattice.shape[0] * sub.prod()
+    label = np.concatenate([label + spin * nlabels for spin in range(nspins)])
+    cell = np.tile(cell, (nspins, 1))
 
-    return index
+    diff = (cell[:, None] - cell[None, :]) % (np.asarray(lattice.shape[1:]) // sub)
+    label1 = np.repeat(label[:, None, None], M, axis=1)
+    label2 = np.repeat(label[None, :, None], M, axis=0)
+    pair = np.concatenate([label1, label2, diff], axis=-1)
+    _, index = np.unique(pair.reshape(M * M, -1), return_inverse=True, axis=0)
+    return index.astype(np.int32).reshape(M, M)
+
+
+def _get_boundary_sign(
+    sublattice: tuple[int, ...] | None,
+) -> NDArray[np.int8] | None:
+    """
+    Boundary signs ``B[i, j] = prod_a b_a ** (x_i^a < x_j^a)`` of all pairs of
+    fermionic modes, with the boundary condition ``b_a`` and the cell coordinates
+    ``x^a`` of the axis ``a``. A translation maps the pairing c_i^† c_j^† to the one
+    of the translated sites times the boundary signs of both operators, so a pairing
+    matrix shared over a sublattice is ``B[i, j]`` times a function of the
+    displacement. None if all signs are 1, or without a sublattice.
+    """
+    sites = get_sites()
+    if sublattice is None or not isinstance(sites, Lattice):
+        return None
+    if not np.any(sites.boundary == -1):
+        return None
+    sign = np.ones((sites.Nsites, sites.Nsites), dtype=np.int8)
+    for x, b in zip(sites.xyz_from_index[:, 1:].T, sites.boundary):
+        if b == -1:
+            sign[x[:, None] < x[None, :]] *= -1
+    return sign
+
+
+def _apply_sign(F: jax.Array, sign: NDArray[np.int8] | None) -> jax.Array:
+    """Multiplies a pairing matrix by its boundary signs, which are their own inverse."""
+    if sign is None:
+        return F
+    return F * jnp.asarray(sign, dtype=F.dtype)
+
+
+def _fold_pairing(F: jax.Array, index: NDArray) -> jax.Array:
+    """
+    The parameters of a full pairing matrix shared over a sublattice: the entry of
+    the last pair of each parameter. A scatter sets the same values on CPU, but the
+    order of repeated indices is undefined on GPU.
+    """
+    index = index.ravel()
+    _, last = np.unique(index[::-1], return_index=True)
+    return F.reshape(-1)[index.size - 1 - last]
 
 
 class GeneralPf(RefModel):
@@ -370,7 +656,7 @@ class GeneralPf(RefModel):
     """
 
     F: jax.Array
-    sublattice: Translation | None
+    sublattice: tuple[int, ...] | None
     dtype: DTypeLike
     out_dtype: DTypeLike
     holomorphic: bool
@@ -378,7 +664,7 @@ class GeneralPf(RefModel):
     def __init__(
         self,
         F: jax.Array | None = None,
-        sublattice: Translation | tuple[int, ...] | None = None,
+        sublattice: Sequence[int] | None = None,
         dtype: DTypeLike | None = None,
         out_dtype: DTypeLike | None = None,
     ):
@@ -386,13 +672,17 @@ class GeneralPf(RefModel):
         Initialize the GeneralPf model.
 
         :param F:
-            The antisymmetric matrix. If None, it will be initialized as paired Fermi sea orbitals.
+            The antisymmetric matrix of shape (Nfmodes, Nfmodes). If None, it is a
+            random antisymmetric matrix with normally distributed entries of the
+            standard deviation :math:`\\sqrt{e / n}`, so that the Pfaffian is of
+            order 1, where :math:`n` is the number of particles, or half the number
+            of fermionic modes if it isn't fixed.
 
         :param sublattice:
-            The translations under which the state is invariant, given as a
-            `~quantax.symmetry.Translation` or a tuple of sublattice sizes along
-            each axis. The parameters are shared between the translated pairs of
-            modes, up to the boundary signs of an anti-periodic lattice. ``None``
+            The sublattice sizes along each axis, e.g. ``(2, 2)`` for a 2x2
+            sublattice. The state is invariant under the translations by a multiple
+            of these sizes: the parameters are shared between the translated pairs
+            of modes, up to the boundary signs of an anti-periodic lattice. ``None``
             leaves every matrix entry free.
 
         :param dtype:
@@ -409,13 +699,15 @@ class GeneralPf(RefModel):
 
         shape = (sites.Nfmodes, sites.Nfmodes)
         if F is None:
-            F = _init_pf_orbs(self.out_dtype)
-        else:
-            if F.shape != shape:
-                raise ValueError(f"Expected F to have shape {shape}, but got {F.shape}")
+            F = jr.normal(get_subkeys(), shape, self.out_dtype)
+            n = sites.Nfmodes // 2 if sites.Ntotal is None else sites.Ntotal
+            F = (F - F.T) / math.sqrt(2) * _init_std(n)
+        elif F.shape != shape:
+            raise ValueError(f"Expected F to have shape {shape}, but got {F.shape}")
 
         self.sublattice = _standardize_sublattice(sublattice)
-        index = _get_pfaffian_indices(self.sublattice)
+        nspins = 2 if get_sites().is_spinful else 1
+        index = _get_pair_indices(self.sublattice, nspins)
         F = _apply_sign(F, self._boundary_sign())
         F_flatten = _fold_pairing(F, index)
 
@@ -429,7 +721,8 @@ class GeneralPf(RefModel):
         Returns the full antisymmetric matrix F.
         """
         F = _to_comp_mat(self.F, self.out_dtype)
-        index = _get_pfaffian_indices(self.sublattice)
+        nspins = 2 if get_sites().is_spinful else 1
+        index = _get_pair_indices(self.sublattice, nspins)
         # before the antisymmetrization, as the boundary signs aren't symmetric
         F_full = _apply_sign(F[index], self._boundary_sign())
         return (F_full - F_full.T) / 2
@@ -532,35 +825,16 @@ class GeneralPf(RefModel):
             return psi
 
 
-def _get_singlet_indices(sublattice: Translation | None) -> NDArray[np.int32]:
-    sites = get_sites()
-    N = sites.Nfmodes // 2
-
-    if sublattice is None:
-        index = np.arange(N * N, dtype=np.int32).reshape(N, N)
-    else:
-        sub_coord = sublattice.get_sublattice_coord()
-        sub_shape = np.max(sub_coord, axis=0) + 1
-
-        diff = (sub_coord[:, None, 1:] - sub_coord[None, :, 1:]) % sub_shape[1:]
-        c1 = np.repeat(sub_coord[:, None, :1], N, axis=1)
-        c2 = np.repeat(sub_coord[None, :, :1], N, axis=0)
-        diff = np.concatenate([c1, c2, diff], axis=-1)
-        _, index = np.unique(diff.reshape(N * N, -1), return_inverse=True, axis=0)
-        index = index.astype(np.int32).reshape(N, N)
-
-    return index
-
-
-class SingletPair(RefModel):
+class BCS(RefModel):
     r"""
-    Singlet paired wavefunction
-    :math:`\psi(n) = \mathrm{det}(n_\uparrow \star F \star n_\downarrow)`.
+    BCS wavefunction projected to a fixed particle number
+    :math:`\psi(n) = \mathrm{det}(n_\uparrow \star F \star n_\downarrow)`,
+    which pairs every spin-up fermion with a spin-down fermion.
     Only works for spinful systems with equal number of spin-up and spin-down particles.
     """
 
     F: jax.Array
-    sublattice: Translation | None
+    sublattice: tuple[int, ...] | None
     dtype: DTypeLike
     out_dtype: DTypeLike
     holomorphic: bool
@@ -568,21 +842,23 @@ class SingletPair(RefModel):
     def __init__(
         self,
         F: jax.Array | None = None,
-        sublattice: Translation | tuple[int, ...] | None = None,
+        sublattice: Sequence[int] | None = None,
         dtype: DTypeLike | None = None,
         out_dtype: DTypeLike | None = None,
     ):
         """
-        Initialize the SingletPair model.
+        Initialize the BCS model.
 
         :param F:
-            The pairing matrix. If None, it will be initialized as paired Fermi sea orbitals.
+            The pairing matrix of shape (Nsites, Nsites). If None, its entries are
+            drawn from a normal distribution with the standard deviation
+            :math:`\\sqrt{e / N_\\uparrow}`, so that the determinant is of order 1.
 
         :param sublattice:
-            The translations under which the state is invariant, given as a
-            `~quantax.symmetry.Translation` or a tuple of sublattice sizes along
-            each axis. The parameters are shared between the translated pairs of
-            sites, up to the boundary signs of an anti-periodic lattice. ``None``
+            The sublattice sizes along each axis, e.g. ``(2, 2)`` for a 2x2
+            sublattice. The state is invariant under the translations by a multiple
+            of these sizes: the parameters are shared between the translated pairs
+            of sites, up to the boundary signs of an anti-periodic lattice. ``None``
             leaves every matrix entry free.
 
         :param dtype:
@@ -596,7 +872,7 @@ class SingletPair(RefModel):
         Nparticles = sites.Nparticles
         if not (isinstance(Nparticles, tuple) and Nparticles[0] == Nparticles[1]):
             raise ValueError(
-                "SingletPair only works for spinful systems with equal numbers of"
+                "BCS only works for spinful systems with equal numbers of"
                 " spin-up and spin-down particles."
             )
 
@@ -606,14 +882,14 @@ class SingletPair(RefModel):
 
         shape = (sites.Nsites, sites.Nsites)
         if F is None:
-            F = _init_paired_orbs(self.out_dtype)
-            F += jr.normal(get_subkeys(), F.shape, F.dtype) * jnp.std(F) * 0.1
-        else:
-            if F.shape != shape:
-                raise ValueError(f"Expected F to have shape {shape}, but got {F.shape}")
+            F = jr.normal(get_subkeys(), shape, self.out_dtype) * _init_std(
+                Nparticles[0]
+            )
+        elif F.shape != shape:
+            raise ValueError(f"Expected F to have shape {shape}, but got {F.shape}")
 
         self.sublattice = _standardize_sublattice(sublattice)
-        index = _get_singlet_indices(self.sublattice)
+        index = _get_pair_indices(self.sublattice)
         F = _apply_sign(F, _get_boundary_sign(self.sublattice))
         F_flatten = _fold_pairing(F, index)
 
@@ -627,7 +903,7 @@ class SingletPair(RefModel):
         Return the full pairing matrix.
         """
         F = _to_comp_mat(self.F, self.out_dtype)
-        index = _get_singlet_indices(self.sublattice)
+        index = _get_pair_indices(self.sublattice)
         return _apply_sign(F[index], _get_boundary_sign(self.sublattice))
 
     def __call__(self, s: jax.Array) -> LogArray:
@@ -705,33 +981,14 @@ class SingletPair(RefModel):
         hoppings. The update modes are treated as upper bounds of the number of
         flips, and unused hop slots are no-ops.
         """
-        sites = get_sites()
         if not isinstance(internal.idx, tuple):
             raise ValueError
         if not isinstance(internal.inv, jax.Array):
             raise ValueError
 
-        if sites.particle_type == PARTICLE_TYPE.spinful_fermion:
-            nhops_up = update_mode["nflips_up"] // 2
-            nhops_dn = update_mode["nflips_dn"] // 2
-        else:
-            # A spin flip moves a fermion between the two sectors of the same site,
-            # so nflips spin flips give nflips/2 hops in each sector.
-            nhops_up = nhops_dn = update_mode["nflips"] // 2
-
-        idx_ann, idx_cre = changed_inds(s, s_old, nhops_up + nhops_dn)
-
-        # Partition the changed modes into sectors by value, not by position:
-        # the update modes are upper bounds, so unused slots carry the fill
-        # ``2 * Nsites`` and the sector boundary is not at a fixed position.
-        # Out-of-sector entries map to the out-of-range fill ``Nsites``, making
-        # them no-ops downstream. Up entries sort first, so they stay ascending
-        # without a sort; down entries need one to push the fills to the back.
-        N = sites.Nsites
-        idx_ann_up = jnp.where(idx_ann < N, idx_ann, N)[:nhops_up]
-        idx_cre_up = jnp.where(idx_cre < N, idx_cre, N)[:nhops_up]
-        idx_ann_dn = jnp.sort(jnp.where(idx_ann >= N, idx_ann - N, N))[:nhops_dn]
-        idx_cre_dn = jnp.sort(jnp.where(idx_cre >= N, idx_cre - N, N))[:nhops_dn]
+        idx_ann_up, idx_cre_up, idx_ann_dn, idx_cre_dn = _spin_changed_inds(
+            s, s_old, update_mode
+        )
 
         idx_up, idx_dn = internal.idx
         sign_up = permute_sign(idx_up, idx_ann_up, idx_cre_up)

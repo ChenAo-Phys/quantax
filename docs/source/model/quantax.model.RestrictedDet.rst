@@ -1,9 +1,9 @@
-﻿quantax.model.SingletPair
-=========================
+﻿quantax.model.RestrictedDet
+===========================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: SingletPair()
+.. autoclass:: RestrictedDet()
    :members:
    :inherited-members:
 

@@ -8,7 +8,13 @@ import jax.numpy as jnp
 import equinox as eqx
 import pytest
 import quantax as qtx
-from quantax.model import GeneralDet, GeneralPf, SingletPair
+from quantax.model import (
+    GeneralDet,
+    RestrictedDet,
+    UnrestrictedDet,
+    GeneralPf,
+    BCS,
+)
 from quantax.sites import Sites
 
 from _dtype import use_dtype
@@ -51,7 +57,14 @@ def _random_model(model_cls, rng):
     if model_cls is GeneralPf:
         F = rng.standard_normal((sites.Nfmodes, sites.Nfmodes))
         return GeneralPf(F=jnp.asarray(F - F.T))
-    return SingletPair(F=jnp.asarray(rng.standard_normal((sites.Nsites,) * 2)))
+    if model_cls is BCS:
+        return BCS(F=jnp.asarray(rng.standard_normal((sites.Nsites,) * 2)))
+    Nup, Ndn = sites.Nparticles
+    Uup = jnp.asarray(rng.standard_normal((sites.Nsites, Nup)))
+    if model_cls is RestrictedDet:
+        return RestrictedDet(U=Uup)
+    Udn = jnp.asarray(rng.standard_normal((sites.Nsites, Ndn)))
+    return UnrestrictedDet(U=(Uup, Udn))
 
 
 class _Chain:
@@ -120,32 +133,52 @@ class _Chain:
             self.s, self.internal = s_new, internal
 
 
-def test_singletpair_spin_ref_forward_matches_call(x64):
+# The models that update the two spin sectors separately. Unequal populations tell
+# the two sectors of UnrestrictedDet apart.
+_SPIN_SECTOR_MODELS = [
+    (BCS, (3, 3)),
+    (RestrictedDet, (3, 3)),
+    (UnrestrictedDet, (4, 2)),
+]
+_SPIN_SECTOR_IDS = ["bcs", "restricteddet", "unrestricteddet"]
+
+
+@pytest.mark.parametrize(
+    "model_cls, Nparticles", _SPIN_SECTOR_MODELS, ids=_SPIN_SECTOR_IDS
+)
+def test_spin_sector_models_spin_ref_forward_matches_call(x64, model_cls, Nparticles):
     use_dtype(jnp.float64)
-    Sites(6, particle_type="spin", Nparticles=(3, 3))
+    Sites(6, particle_type="spin", Nparticles=Nparticles)
     rng = np.random.default_rng(0)
-    model = _random_model(SingletPair, rng)
+    model = _random_model(model_cls, rng)
     assert model.required_update_modes == ("nflips",)
 
     # n(n-1)/2 is odd for n=3, exercising the determinant reordering sign
-    s = jnp.array([1, 1, 1, -1, -1, -1], dtype=jnp.float64)
+    Nup = Nparticles[0]
+    s = jnp.asarray(np.array([1] * Nup + [-1] * (6 - Nup), dtype=np.float64))
     chain = _Chain(model, s, {"nflips": 4})
     for _ in range(30):
         k = int(rng.choice([1, 2]))
         chain.step(_random_spin_update(rng, np.asarray(chain.s), k), {"nflips": 2 * k})
 
 
-def test_singletpair_fermion_ref_forward_matches_call(x64):
+@pytest.mark.parametrize(
+    "model_cls, Nparticles", _SPIN_SECTOR_MODELS, ids=_SPIN_SECTOR_IDS
+)
+def test_spin_sector_models_fermion_ref_forward_matches_call(
+    x64, model_cls, Nparticles
+):
     use_dtype(jnp.float64)
     N = 6
-    Sites(N, particle_type="spinful_fermion", Nparticles=(3, 3))
+    Sites(N, particle_type="spinful_fermion", Nparticles=Nparticles)
     rng = np.random.default_rng(1)
-    model = _random_model(SingletPair, rng)
+    model = _random_model(model_cls, rng)
     assert model.required_update_modes == ("nflips_up", "nflips_dn")
 
+    Nup, Ndn = Nparticles
     s_np = -np.ones(2 * N)
-    s_np[rng.choice(N, 3, replace=False)] = 1
-    s_np[N + rng.choice(N, 3, replace=False)] = 1
+    s_np[rng.choice(N, Nup, replace=False)] = 1
+    s_np[N + rng.choice(N, Ndn, replace=False)] = 1
 
     # the exact per-sector modes, as given by ParticleHopUp/Dn and by the
     # nflips_up_dn_filter of Operator.Oloc, with empty row or column updates

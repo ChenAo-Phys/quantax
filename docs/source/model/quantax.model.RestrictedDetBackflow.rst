@@ -1,9 +1,9 @@
-﻿quantax.model.DetBackflow
-=========================
+﻿quantax.model.RestrictedDetBackflow
+===================================
 
 .. currentmodule:: quantax.model
 
-.. autoclass:: DetBackflow()
+.. autoclass:: RestrictedDetBackflow()
    :members:
    :inherited-members:
 

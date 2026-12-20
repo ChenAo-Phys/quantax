@@ -2,12 +2,9 @@
 Construction-level tests for the mean-field models in ``quantax.model.fermion_mf``.
 
 These complement the amplitude-level checks in ``test_fermion_mf_call.py`` and
-``test_fermion_mf_ref.py`` by pinning the parameter-init logic: the Fermi-sea default
-orbitals and their spin block structure, the storage of complex parameters as real
-numbers, the sublattice-constrained pairing matrices, and the input-validation error
-paths. They also guard the shared initializers ``_init_det_orbs`` /
-``_init_paired_orbs`` that the determinant and Pfaffian models build on, on spinful
-and spinless systems.
+``test_fermion_mf_ref.py`` by pinning the parameter-init logic: the random default
+parameters, the storage of complex parameters as real numbers, the
+sublattice-constrained pairing matrices, and the input-validation error paths.
 """
 
 import numpy as np
@@ -15,18 +12,21 @@ import jax
 import jax.numpy as jnp
 import equinox as eqx
 import pytest
-from quantax.sites import Chain, Sites
+from scipy.stats import chi2
+from quantax.sites import Chain, Square, Grid, Lattice, Sites
 from quantax.symmetry import Translation
-from quantax.global_defs import PARTICLE_TYPE
-from quantax.model import GeneralDet, GeneralPf, SingletPair
+from quantax.global_defs import PARTICLE_TYPE, get_sites
+from quantax.model import (
+    GeneralDet,
+    RestrictedDet,
+    UnrestrictedDet,
+    GeneralPf,
+    BCS,
+)
 from quantax.model.fermion_mf import (
-    _init_det_orbs,
-    _init_paired_orbs,
-    _get_pfaffian_indices,
-    _get_singlet_indices,
+    _get_pair_indices,
     _get_boundary_sign,
 )
-from _dtype import use_dtype
 
 
 # --------------------------------------------------------------------------- #
@@ -47,70 +47,113 @@ def _spinful_chain(L=4, Nparticles=(2, 2)):
     )
 
 
-def _hopping(L):
-    """Nearest-neighbour hopping matrix of a periodic chain, h_ij = -1."""
-    h = np.zeros((L, L))
-    i = np.arange(L)
-    h[i, (i + 1) % L] = h[(i + 1) % L, i] = -1.0
-    return h
-
-
-def _orbital_energy(U, h):
-    """Hopping energy tr(h rho) of the Slater determinant of the columns of U."""
-    U = np.asarray(U)
-    rho = U @ np.linalg.inv(U.conj().T @ U) @ U.conj().T
-    return np.trace(h @ rho).real
-
-
 # --------------------------------------------------------------------------- #
-# Fermi-sea default orbitals
+# random default parameters
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize(
-    "Nparticles, Nup, Ndn",
-    [((2, 1), 2, 1), (4, 2, 2), (3, 1, 2)],
-    ids=["tuple", "int-even", "int-odd"],
-)
-def test_init_det_orbs_spinful_shape_and_block_diagonal(Nparticles, Nup, Ndn):
-    # For spinful systems the orbital matrix is block-diagonal in spin: the spin-up
-    # rows carry no weight on the spin-down columns and vice versa. The int case
-    # splits Ntotal as (Ntotal // 2, Ntotal - Ntotal // 2), matching GeneralDet.
-    # on a non-lattice Sites the spinless orbitals are random instead of a Fermi sea
-    sites = Sites(4, particle_type=PARTICLE_TYPE.spinful_fermion, Nparticles=Nparticles)
-    L = sites.Nsites
-    U = np.asarray(_init_det_orbs(jnp.float32))
-    assert U.shape == (sites.Nfmodes, sites.Ntotal) == (8, Nup + Ndn)
-    # up rows (0:L) must be zero on the down columns (Nup:)
-    assert np.abs(U[:L, Nup:]).max() == 0.0
-    # down rows (L:) must be zero on the up columns (:Nup)
-    assert np.abs(U[L:, :Nup]).max() == 0.0
+def _full_matrices(model):
+    """The full matrices of a model: U or F, and both U of UnrestrictedDet."""
+    full = model.F_full if hasattr(model, "F_full") else model.U_full
+    return list(full) if isinstance(full, tuple) else [full]
 
 
-# spinful Nparticles or the number of spinless fermions
-_FERMI_SEA_CASES = {"spinless": 3, "spinful": (3, 1)}
-
-
-@pytest.mark.parametrize("case", _FERMI_SEA_CASES)
-def test_default_orbitals_fill_the_fermi_sea(case):
-    # The default orbitals are the lowest tight-binding orbitals plus 10% noise, so
-    # the hopping energy is close to the exact Fermi sea. The 6-site chain is closed
-    # shell for 3 and 1 fermions (levels -2 | -1, -1 | 1, 1, 2): a wrong orbital
-    # choice costs >= 1 (>= 2 for 3 fermions), while the noise costs < 0.14 (60
-    # seeds).
-    Nparticles = _FERMI_SEA_CASES[case]
-    L = 6
-    h = _hopping(L)
-    E0 = np.cumsum(np.linalg.eigvalsh(h))  # E0[n - 1]: Fermi sea of n fermions
-    if isinstance(Nparticles, int):
-        _spinless_chain(L, Nparticles)
-        hopping, E_sea = h, E0[2]
+def _default_stds(model):
+    """
+    The standard deviations sqrt(e / n) of the default entries of the full matrices of
+    a model, which keep its determinants or Pfaffian of n particles of order 1.
+    """
+    Nparticles = get_sites().Nparticles
+    if isinstance(model, UnrestrictedDet):
+        ns = list(Nparticles)
+    elif isinstance(model, (RestrictedDet, BCS)):
+        ns = [Nparticles[0]]
     else:
-        # unequal populations tell the spin-up and spin-down orbitals apart
-        _spinful_chain(L, Nparticles)
-        hopping, E_sea = np.kron(np.eye(2), h), E0[2] + E0[0]
+        ns = [get_sites().Ntotal]
+    return [np.sqrt(np.e / n) for n in ns]
 
-    U = GeneralDet().U_full
-    # the lower bound is variational, up to the float32 rounding of the orbitals
-    assert E_sea - 1e-6 < _orbital_energy(U, hopping) < E_sea + 0.5
+
+def _free_entries(model):
+    """
+    The independent entries of the full matrices of a model, divided by the standard
+    deviations of the default parameters, so that they are standard normal for these.
+    The independent entries of the Pfaffian are its strict upper triangle.
+    """
+    fulls = [np.asarray(x) for x in _full_matrices(model)]
+    stds = _default_stds(model)
+    if isinstance(model, GeneralPf):
+        (F,) = fulls
+        np.testing.assert_array_equal(F, -F.T)
+        return F[np.triu_indices(F.shape[0], k=1)] / stds[0]
+    return np.concatenate([x.ravel() / std for x, std in zip(fulls, stds)])
+
+
+def _assert_standard_normal(x):
+    # The sum of squares of n standard normal numbers is chi-square distributed with
+    # n degrees of freedom, and lies outside of these bounds with a probability of 1e-6.
+    assert x.size >= 15
+    lo, hi = chi2.ppf(5e-7, x.size), chi2.isf(5e-7, x.size)
+    assert lo < np.sum(x**2) < hi
+
+
+# the shapes of the full matrices, for (8, 8) spinful and 8 spinless fermions on a
+# chain of 16 sites
+_DEFAULT_CASES = {
+    "spinful": (
+        (8, 8),
+        {
+            GeneralDet: [(32, 16)],
+            RestrictedDet: [(16, 8)],
+            UnrestrictedDet: [(16, 8), (16, 8)],
+            GeneralPf: [(32, 32)],
+            BCS: [(16, 16)],
+        },
+    ),
+    "spinless": (8, {GeneralDet: [(16, 8)], GeneralPf: [(16, 16)]}),
+}
+
+
+@pytest.mark.parametrize("case", _DEFAULT_CASES)
+def test_default_parameters_are_random(case):
+    # Without parameters the models don't prefer any orbitals: the entries of the full
+    # matrices are normal with the standard deviation sqrt(e / n) of n particles, up
+    # to the antisymmetry of the Pfaffian, with an independent draw for each model.
+    # With >= 120 entries the chi-square bound excludes standard normal entries, the
+    # unscaled ones, except for the spinless Pfaffian, where e / n = 0.34 is close to
+    # their variance 1 / 2. Two draws agree within 0.1 on a normalized entry with a
+    # probability of 0.06, so on all of the >= 15 entries with one below 1e-18.
+    Nparticles, shapes = _DEFAULT_CASES[case]
+    if isinstance(Nparticles, int):
+        _spinless_chain(16, Nparticles)
+    else:
+        _spinful_chain(16, Nparticles)
+
+    for cls, shape in shapes.items():
+        model1, model2 = cls(), cls()
+        fulls = _full_matrices(model1)
+        assert [x.shape for x in fulls] == shape
+        assert all(x.dtype == jnp.float32 for x in fulls)
+        x1, x2 = _free_entries(model1), _free_entries(model2)
+        _assert_standard_normal(x1)
+        assert np.abs(x1 - x2).max() > 0.1
+
+
+def test_default_parameters_follow_the_dtypes():
+    # The default parameters are drawn in out_dtype. A complex normal number has
+    # independent real and imaginary parts of half its variance, stored as a complex
+    # number or as two real ones.
+    _spinful_chain(6, (3, 3))
+    kwargs = [
+        dict(dtype=jnp.complex64),
+        dict(dtype=jnp.float32, out_dtype=jnp.complex64),
+    ]
+    for cls in [GeneralDet, RestrictedDet, UnrestrictedDet, GeneralPf, BCS]:
+        for kw in kwargs:
+            model = cls(**kw)
+            params = jax.tree.leaves(eqx.filter(model, eqx.is_inexact_array))
+            assert all(p.dtype == kw["dtype"] for p in params)
+            assert all(x.dtype == jnp.complex64 for x in _full_matrices(model))
+            x = _free_entries(model)
+            _assert_standard_normal(x.real * np.sqrt(2))
+            _assert_standard_normal(x.imag * np.sqrt(2))
 
 
 # --------------------------------------------------------------------------- #
@@ -123,8 +166,12 @@ def _cplx(rng, shape):
 # model factories on a (2, 2) spinful 4-site chain: Nfmodes = 8, Ntotal = 4
 _REAL_TO_CPL_CASES = {
     "generaldet": lambda rng, **kw: GeneralDet(U=_cplx(rng, (8, 4)), **kw),
+    "restricteddet": lambda rng, **kw: RestrictedDet(U=_cplx(rng, (4, 2)), **kw),
+    "unrestricteddet": lambda rng, **kw: UnrestrictedDet(
+        U=(_cplx(rng, (4, 2)), _cplx(rng, (4, 2))), **kw
+    ),
     "generalpf": lambda rng, **kw: GeneralPf(F=_cplx(rng, (8, 8)), **kw),
-    "singletpair": lambda rng, **kw: SingletPair(F=_cplx(rng, (4, 4)), **kw),
+    "bcs": lambda rng, **kw: BCS(F=_cplx(rng, (4, 4)), **kw),
 }
 
 
@@ -162,8 +209,17 @@ def test_real_dtype_complex_out_dtype_stores_real_and_imag(case):
 # wrong parameter shapes on a (2, 2) spinful 4-site chain: Nfmodes = 8, Ntotal = 4
 _WRONG_SHAPES = {
     "generaldet": (lambda: GeneralDet(U=jnp.zeros((8, 3))), "Expected U"),
+    "restricteddet": (lambda: RestrictedDet(U=jnp.zeros((4, 3))), "Expected U"),
+    "unrestricteddet-up": (
+        lambda: UnrestrictedDet(U=(jnp.zeros((4, 3)), jnp.zeros((4, 2)))),
+        "Expected Uup",
+    ),
+    "unrestricteddet-dn": (
+        lambda: UnrestrictedDet(U=(jnp.zeros((4, 2)), jnp.zeros((4, 3)))),
+        "Expected Udn",
+    ),
     "generalpf": (lambda: GeneralPf(F=jnp.zeros((8, 9))), "Expected F"),
-    "singletpair": (lambda: SingletPair(F=jnp.zeros((4, 5))), "Expected F"),
+    "bcs": (lambda: BCS(F=jnp.zeros((4, 5))), "Expected F"),
 }
 
 
@@ -183,11 +239,31 @@ _UNSUPPORTED = {
         ValueError,
         "fixed amount of particles",
     ),
-    "singletpair-spinless": (
-        _spinless_chain,
-        SingletPair,
+    "restricteddet-spinless": (_spinless_chain, RestrictedDet, ValueError, "spinful"),
+    "restricteddet-unequal": (
+        lambda: _spinful_chain(4, (2, 1)),
+        RestrictedDet,
         ValueError,
-        "SingletPair only works for spinful",
+        "equal number of spin-up and spin-down",
+    ),
+    "unrestricteddet-spinless": (
+        _spinless_chain,
+        UnrestrictedDet,
+        ValueError,
+        "spinful",
+    ),
+    # an integer (total-only) particle number doesn't fix the spin populations
+    "unrestricteddet-total-N": (
+        lambda: _spinful_chain(4, 4),
+        UnrestrictedDet,
+        ValueError,
+        "UnrestrictedDet requires",
+    ),
+    "bcs-spinless": (
+        _spinless_chain,
+        BCS,
+        ValueError,
+        "BCS only works for spinful",
     ),
 }
 
@@ -201,54 +277,8 @@ def test_rejects_unsupported_system(case):
 
 
 # --------------------------------------------------------------------------- #
-# Pfaffian families: default pairing, sublattice constraint
+# Pfaffian families: sublattice constraint
 # --------------------------------------------------------------------------- #
-def test_default_spinful_pairing_is_a_singlet():
-    # The default pairing is a singlet, F = [[0, F0], [-F0^T, 0]] with a symmetric
-    # F0: the same-spin blocks and the antisymmetric part of F0 carry only the 10%
-    # noise, and SingletPair starts from the same F0 as GeneralPf. These ratios stay
-    # below 0.15 (60 seeds), and pairing up_k with down_{k+1} instead gives an
-    # antisymmetric part >= 0.9.
-    # The pairs carry zero momentum, so F0 is translation invariant up to the noise
-    # (relative change < 0.2, 60 seeds).
-    L = 4
-    _spinful_chain(L, (2, 2))
-    models = [GeneralPf(), SingletPair()]
-    # one compilation instead of many eager ones
-    F_full = eqx.filter_jit(lambda ms: [m.F_full for m in ms])(models)
-    F_pf, F_singlet = map(np.asarray, F_full)
-    F0 = F_pf[:L, L:]
-    singlet = np.abs(F0).mean()
-    assert np.abs(F_pf[:L, :L]).mean() < 0.3 * singlet
-    assert np.abs(F_pf[L:, L:]).mean() < 0.3 * singlet
-    T = (np.arange(L) + 1) % L  # translation by one site
-    for F in [F0, F_singlet]:
-        assert np.linalg.norm(F - F.T) < 0.3 * np.linalg.norm(F + F.T)
-        assert np.linalg.norm(F[T][:, T] - F) < 0.5 * np.linalg.norm(F)
-    assert np.linalg.norm(F_singlet - F0) < 0.3 * np.linalg.norm(F0)
-
-    # Complex orbitals are plane waves, so zero momentum needs phi_k(up) paired with
-    # phi_k^*(down), i.e. k with -k; pairing phi_k(up) with phi_k(down) has momentum
-    # 2k and gives F0 = delta_{x+y,0}. The noise-free F0 is checked to save the
-    # compilations of the complex models.
-    F0 = np.asarray(_init_paired_orbs(jnp.complex64))
-    np.testing.assert_allclose(F0, F0.T, atol=1e-6)
-    np.testing.assert_allclose(F0[T][:, T], F0, atol=1e-6)
-
-
-def test_default_spinless_pairing_is_random():
-    # Spinless fermions have no singlets to pair, so the default Pfaffian is a random
-    # antisymmetric matrix, with an independent draw for each model.
-    sites = _spinless_chain(6, 3)
-    M = sites.Nfmodes
-    F1, F2 = eqx.filter_jit(lambda ms: [m.F_full for m in ms])(
-        [GeneralPf(), GeneralPf()]
-    )
-    assert F1.shape == (M, M)
-    np.testing.assert_array_equal(F1, -F1.T)
-    assert np.abs(F1 - F2).max() > 0.1 * np.abs(F1).max()
-
-
 def _assert_translation_invariant(F_full, L, shift_sites=2):
     """F_full(T i, T j) = F_full(i, j) for T a shift by two sites, but not by one."""
     F_full = np.asarray(F_full)
@@ -264,16 +294,82 @@ def _assert_translation_invariant(F_full, L, shift_sites=2):
     assert not np.allclose(F_full[T1][:, T1], F_full)
 
 
-def test_sublattice_apbc_odd_filling_needs_complex_dtype():
-    # An odd number of fermions with an anti-periodic boundary has complex sectors of
-    # the translations, so a sublattice needs a complex default dtype, although it
-    # only shares parameters between translated pairs.
+def _translation(lattice, axis, step, nspins):
+    """The permutation of ``nspins`` copies of the sites by a translation."""
+    xyz = lattice.xyz_from_index.copy()
+    xyz[:, 1 + axis] = (xyz[:, 1 + axis] + step) % lattice.shape[1 + axis]
+    g = lattice.index_from_xyz[tuple(xyz.T)]
+    return np.concatenate([g + spin * lattice.Nsites for spin in range(nspins)])
+
+
+@pytest.mark.parametrize("nspins", [1, 2])
+@pytest.mark.parametrize(
+    "make_lattice, sublattice",
+    [
+        (lambda: Square(4), (2, 2)),
+        (lambda: Grid((4, 6)), (2, 3)),
+        (lambda: Grid((4, 6)), (1, 2)),
+        # two sites per unit cell are two positions of every sublattice cell
+        (lambda: Lattice([4, 2], np.eye(2), [[0, 0], [0.5, 0.5]]), (2, 1)),
+    ],
+    ids=["square-2x2", "grid-2x3", "grid-1x2", "two-site-cell"],
+)
+def test_pair_indices_are_shared_over_the_sublattice(make_lattice, sublattice, nspins):
+    # One parameter per orbit of pairs of modes under the translations by a multiple
+    # of the sublattice sizes: the indices are invariant under these translations
+    # and under no shorter ones, and every parameter is shared by one pair per
+    # sublattice cell.
+    lattice = make_lattice()
+    M = nspins * lattice.Nsites
+    ncells = lattice.ncells // int(np.prod(sublattice))
+    index = _get_pair_indices(sublattice, nspins)
+    assert index.shape == (M, M) and index.dtype == np.int32
+    assert np.array_equal(np.bincount(index.ravel()), np.full(M * M // ncells, ncells))
+    for axis, size in enumerate(sublattice):
+        for step in range(1, size + 1):
+            g = _translation(lattice, axis, step, nspins)
+            invariant = np.array_equal(index[g][:, g], index)
+            assert invariant == (step == size)
+    # without a sublattice every pair is free
+    free = _get_pair_indices(None, nspins)
+    assert np.array_equal(free.ravel(), np.arange(M * M))
+
+
+def test_sublattice_is_a_sequence_of_sizes():
+    # The sublattice is given by its size along each axis. A list is stored as a
+    # tuple, and a size that doesn't divide the lattice is rejected, as are an integer
+    # and a Translation.
+    _spinful_chain(6, (3, 3))
+    assert GeneralPf(sublattice=[2]).sublattice == (2,)
+    assert BCS(sublattice=(3,)).sublattice == (3,)
+    assert GeneralPf().sublattice is None
+    for sublattice in [2, (2, 2), Translation([2])]:
+        with pytest.raises(ValueError, match="sequence of the sublattice sizes"):
+            GeneralPf(sublattice=sublattice)
+    for sublattice in [(4,), (0,), (-2,)]:
+        with pytest.raises(ValueError, match="divide the lattice shape"):
+            GeneralPf(sublattice=sublattice)
+
+
+def test_sublattice_spans_an_open_axis():
+    # An open boundary has no translations, so the sublattice is the full lattice
+    # along its axis, which shares nothing.
+    Grid((2, 4), (0, 1), PARTICLE_TYPE.spinless_fermion, 4)
+    with pytest.raises(ValueError, match="open boundaries"):
+        GeneralPf(sublattice=(1, 2))
+    assert GeneralPf(sublattice=(2, 2)).F.size == 8 * 8 // 2
+    assert GeneralPf(sublattice=(2, 4)).F.size == 8 * 8
+
+
+def test_sublattice_apbc_odd_filling_stays_real():
+    # A sublattice only shares parameters between translated pairs: unlike the
+    # translation symmetry, whose sectors are complex for an odd number of fermions
+    # with an anti-periodic boundary, it doesn't need a complex default dtype.
     Chain(4, -1, PARTICLE_TYPE.spinful_fermion, (2, 1))
+    model = GeneralPf(sublattice=(2,))
+    assert model.F.shape == (4 * 4 * 2,) and model.F.dtype == jnp.float32
     with pytest.raises(ValueError, match="set_default_dtype"):
-        GeneralPf(sublattice=(2,))
-    use_dtype(jnp.complex64)
-    assert GeneralPf(sublattice=(2,)).F.shape == (4 * 4 * 2,)
-    assert GeneralPf(sublattice=Translation([2])).F.shape == (4 * 4 * 2,)
+        Translation([2])
 
 
 def _signed_translation(lattice, shift):
@@ -305,9 +401,9 @@ def test_sublattice_pairing_follows_the_boundary(x64):
             return F_full[g[:L]][:, g[:L]] - phi[:L, None] * phi[None, L:] * F_full
         return F_full[g][:, g] - phi[:, None] * phi[None, :] * F_full
 
-    sublattice = Translation([2])
+    sublattice = (2,)
     models = [
-        SingletPair(sublattice=sublattice, dtype=jnp.float64),
+        BCS(sublattice=sublattice, dtype=jnp.float64),
         GeneralPf(sublattice=sublattice, dtype=jnp.float64),
     ]
     F_fulls = eqx.filter_jit(lambda ms: [m.F_full for m in ms])(models)
@@ -332,8 +428,8 @@ def test_sublattice_folds_covariant_pairing_exactly(x64):
     A = np.zeros((L, L))
     A[i, j] = lattice.sign[i, j]
     G = 0.7 * np.eye(L) + 0.4 * A + 0.2 * A @ A + 0.3 * A.T
-    sublattice = Translation([1])
-    sp = SingletPair(F=jnp.asarray(G), sublattice=sublattice)
+    sublattice = (1,)
+    sp = BCS(F=jnp.asarray(G), sublattice=sublattice)
     assert sp.F.size == L and sp.F.dtype == jnp.float64
     np.testing.assert_allclose(sp.F_full, G, atol=1e-12)
     # pairs of equal spins: antisymmetric covariant blocks
@@ -353,7 +449,7 @@ def test_sublattice_boundary_signs(boundary):
         return
     Chain(4, boundary, PARTICLE_TYPE.spinful_fermion, (2, 2))
     assert _get_boundary_sign(None) is None
-    sign = _get_boundary_sign(Translation([2]))
+    sign = _get_boundary_sign((2,))
     if boundary == 1:
         assert sign is None
     else:
@@ -366,20 +462,20 @@ def test_sublattice_pairing_is_translation_invariant():
     # A sublattice (2,) shares the pairing amplitudes between pairs related by a
     # translation of two sites, with one parameter per orbit of site pairs. The spin
     # label is an extra sublattice index of GeneralPf (4 x 4 x 3 orbits), while
-    # SingletPair pairs up with down sites (2 x 2 x 3 orbits).
+    # BCS pairs up with down sites (2 x 2 x 3 orbits).
     L = 6
     _spinful_chain(L, (3, 3))
     rng = np.random.default_rng(1)
     F = rng.standard_normal((2 * L, 2 * L))
     F = jnp.asarray(F - F.T)
     F_sp = jnp.asarray(rng.standard_normal((L, L)))
-    sublattice = Translation(np.diag((2,)))
+    sublattice = (2,)
 
     # the construction from explicit parameters is jitted, see above
     @eqx.filter_jit
     def build():
         pf = GeneralPf(F=F, sublattice=sublattice)
-        sp = SingletPair(F=F_sp, sublattice=sublattice)
+        sp = BCS(F=F_sp, sublattice=sublattice)
         return pf.F, pf.F_full, sp.F, sp.F_full
 
     pf_params, pf_full, sp_params, sp_full = build()
@@ -390,16 +486,9 @@ def test_sublattice_pairing_is_translation_invariant():
 
     # A matrix that isn't invariant is folded to the entry of the last pair of each
     # parameter, whatever the backend does with the repeated indices of a scatter.
-    for params, matrix, get_index in [
-        (pf_params, F, _get_pfaffian_indices),
-        (sp_params, F_sp, _get_singlet_indices),
-    ]:
+    for params, matrix, nspins in [(pf_params, F, 2), (sp_params, F_sp, 1)]:
         last = np.zeros(params.size, dtype=params.dtype)
         # numpy keeps the last assignment of a repeated index
-        last[get_index(sublattice).ravel()] = np.asarray(matrix).ravel()
+        index = _get_pair_indices(sublattice, nspins)
+        last[index.ravel()] = np.asarray(matrix).ravel()
         np.testing.assert_array_equal(np.asarray(params), last)
-
-    # a tuple is the shape of the unit cell
-    np.testing.assert_array_equal(GeneralPf(F=F, sublattice=(2,)).F, pf_params)
-    with pytest.raises(ValueError, match="Invalid sublattice type"):
-        GeneralPf(F=F, sublattice=2)

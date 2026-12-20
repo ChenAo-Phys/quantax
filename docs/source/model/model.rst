@@ -25,21 +25,26 @@ Fermionic Mean-field
     :toctree:
 
     GeneralDet
+    RestrictedDet
+    UnrestrictedDet
     GeneralPf
-    SingletPair
+    BCS
 
 
 Backflow
 --------
 
-The backflow models make the mean-field orbitals configuration-dependent through a
-neural network ``net``.
+The backflow models take the matrices of the fermionic mean-field models from the
+output of a neural network ``net``, which makes them configuration-dependent.
 
 .. autosummary::
     :toctree:
 
-    DetBackflow
-    PfBackflow
+    GeneralDetBackflow
+    RestrictedDetBackflow
+    UnrestrictedDetBackflow
+    GeneralPfBackflow
+    BCS_Backflow
 
 
 Jastrow factors
@@ -49,4 +54,4 @@ Jastrow factors
     :toctree:
 
     Jastrow
-    GeneralJastrow
+    GeneralJastrowMF
