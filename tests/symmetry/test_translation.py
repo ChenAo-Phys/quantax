@@ -1,7 +1,7 @@
 import pytest
 import numpy as np
 import jax.numpy as jnp
-from quantax.sites import Grid, Lattice, Square
+from quantax.sites import Grid, Square
 from quantax.symmetry import Translation, TransND
 from _dtype import use_dtype
 
@@ -114,58 +114,3 @@ def test_negative_translation_momentum_mirror():
         Pp = projector(Translation((1, 0), sector=q))
         Pn = projector(Translation((-1, 0), sector=(4 - q) % 4))
         assert np.allclose(Pp, Pn, atol=1e-6)
-
-
-# --- sublattice coordinates ---
-
-
-def _order(g):
-    # order of the permutation g, i.e. the period of its translation
-    k, p = 1, g
-    while not np.array_equal(p, np.arange(g.size)):
-        k, p = k + 1, p[g]
-    return k
-
-
-@pytest.mark.parametrize(
-    "lattice, vectors",
-    [
-        (lambda: Square(4), [[2, 0], [0, 2]]),
-        # negative vectors once gave a negative period (regression)
-        (lambda: Square(4), [[-2, 0], [0, 2]]),
-        # a vector off the lattice axes, with periods 2 and 4
-        (lambda: Square(4), [[2, 0], [1, 1]]),
-        # two sites per unit cell enlarge the set of sublattice channels
-        (lambda: Lattice([4, 2], np.eye(2), [[0, 0], [0.5, 0.5]]), [[2, 0], [0, 1]]),
-    ],
-    ids=["square", "negative_vector", "skewed", "two_site_cell"],
-)
-def test_sublattice_coord(lattice, vectors):
-    # [channel, x', y'] labels each site uniquely, and translating a site by a
-    # sublattice vector keeps its channel and moves it by one sublattice step.
-    # This is what lets Jastrow / pairing parameters be shared between sites.
-    lattice = lattice()
-    t = Translation(vectors)
-    coord = t.get_sublattice_coord()
-    # The coordinate along a sublattice vector has the period of its translation.
-    # A coordinate system [channel, x', y'] needs the group to be the direct
-    # product of its generators' cyclic groups, i.e. |G| = product of the periods.
-    generator = [np.asarray(Translation(v)._perm[1]) for v in vectors]
-    period = np.array([_order(g) for g in generator])
-    assert len({tuple(p) for p in np.asarray(t._perm).tolist()}) == np.prod(period)
-    nchannel = lattice.Nsites // np.prod(period)
-    assert len({tuple(c) for c in coord}) == lattice.Nsites
-    assert np.all((coord[:, 1:] >= 0) & (coord[:, 1:] < period))
-    assert set(coord[:, 0]) == set(range(nchannel))
-    for k, g in enumerate(generator):
-        step = np.zeros(lattice.ndim, dtype=int)
-        step[k] = 1
-        shifted = coord.copy()
-        shifted[:, 1:] = (shifted[:, 1:] + step) % period
-        assert np.array_equal(coord[g], shifted)
-
-
-def test_sublattice_coord_needs_one_vector_per_axis():
-    Square(4)
-    with pytest.raises(ValueError):
-        Translation((2, 0)).get_sublattice_coord()

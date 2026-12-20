@@ -31,9 +31,9 @@ class Translation(Symmetry):
             A fermion translated around an axis with an anti-periodic boundary picks
             up a sign, so that :math:`T^n = -1` for an odd number of fermions. The
             eigenvalues are then :math:`e^{i \pi (2 q + 1) / n}`, which generally
-            require a complex default data type, also when the translation only
-            defines a sublattice. The number of fermions is taken from the fixed
-            ``Nparticles`` of the lattice, and assumed to be even without them.
+            require a complex default data type. The number of fermions is taken
+            from the fixed ``Nparticles`` of the lattice, and assumed to be even
+            without them.
         """
         lattice = get_lattice()
         vectors = np.asarray(vectors, dtype=np.int64).reshape(-1, lattice.ndim)
@@ -79,27 +79,6 @@ class Translation(Symmetry):
     def vectors(self) -> np.ndarray:
         """The translation vectors."""
         return self._vectors.copy()
-
-    def get_sublattice_coord(self) -> np.ndarray:
-        """Get the coordinate of lattice sites in the sublattice."""
-        vectors = self.vectors
-        lattice = get_lattice()
-        if vectors.shape[0] != lattice.ndim:
-            raise ValueError("Incompatible lattice and sublattice vector dimensions.")
-        period = lattice.shape[1:] // np.where(vectors != 0, vectors, lattice.shape[1:])
-        period = np.max(np.abs(period), axis=1)
-
-        coord = lattice.xyz_from_index.copy()
-        channel = coord[:, 0]
-        coord = coord[:, 1:]
-        coord_sub = np.linalg.solve(vectors.T, coord.T).T
-        coord_subint = np.floor(coord_sub + 1e-8).astype(np.int32)
-        vec_left = coord - coord_subint @ vectors
-        _, channel_sub = np.unique(vec_left, axis=0, return_inverse=True)
-        channel_sub += channel * np.max(channel_sub + 1)
-        coord_subint %= period
-        new_coord = np.concatenate([channel_sub[:, None], coord_subint], axis=1)
-        return new_coord
 
 
 def TransND(sector: int | tuple[int, ...] = 0) -> Translation:

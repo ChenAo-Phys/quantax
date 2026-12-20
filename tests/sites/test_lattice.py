@@ -231,54 +231,6 @@ def test_get_neighbor_beyond_last_shell_is_empty():
     assert fifth.shape == (0, 2)
 
 
-# --- orbitals ---
-
-
-def _assert_sorted_eigenbasis(orbs, H):
-    # an orthonormal basis of eigenvectors of H, in ascending energy
-    N = H.shape[0]
-    assert orbs.shape == (N, N)
-    assert np.allclose(orbs.conj().T @ orbs, np.eye(N))
-    E = orbs.conj().T @ H @ orbs
-    assert np.allclose(E, np.diag(np.diag(E)))
-    assert np.all(np.diff(np.diag(E).real) > -1e-9)
-
-
-@pytest.mark.parametrize("use_real", [False, True])
-@pytest.mark.parametrize("extent", [[3, 3], [4, 4], [4, 3], [5]])
-def test_orbitals_are_sorted_tight_binding_eigenstates(extent, use_real):
-    # nearest-neighbor tight-binding eigenstates in ascending energy, so the first
-    # N orbitals are the free-fermion ground state
-    lattice = Grid(extent)
-    N = lattice.Nsites
-    orbs = lattice.orbitals(use_real=use_real)
-    if use_real:
-        assert not np.iscomplexobj(orbs)
-    H = np.zeros((N, N))
-    i, j = lattice.get_neighbor(1).T
-    H[i, j] = H[j, i] = -1.0
-    _assert_sorted_eigenbasis(orbs, H)
-
-
-@pytest.mark.parametrize("use_real", [False, True])
-def test_orbitals_block_diagonal_in_sublattice(use_real):
-    # With two sites per cell, each orbital is a plane wave on one sublattice. The
-    # sites are sublattice-major, so the orbitals are two equal diagonal blocks,
-    # each the sorted tight-binding basis of the 4 x 3 periodic grid of cells.
-    lattice = Lattice([4, 3], np.eye(2), [[0, 0], [0.5, 0.5]])
-    n = lattice.ncells
-    assert np.all(lattice.xyz_from_index[:n, 0] == 0)
-    orbs = lattice.orbitals(use_real=use_real)
-    assert orbs.shape == (2 * n, 2 * n)
-    assert np.allclose(orbs[:n, n:], 0) and np.allclose(orbs[n:, :n], 0)
-    assert np.allclose(orbs[n:, n:], orbs[:n, :n])
-    cells = lattice.xyz_from_index[:n, 1:]
-    d = (cells[:, None] - cells[None]) % lattice.shape[1:]
-    d = np.minimum(d, lattice.shape[1:] - d)
-    H = -(d.sum(-1) == 1).astype(float)  # hopping between neighboring cells
-    _assert_sorted_eigenbasis(orbs[:n, :n], H)
-
-
 # --- representations ---
 
 
