@@ -15,7 +15,7 @@ from quantax.model import (
     GeneralPf,
     BCS,
 )
-from quantax.sites import Sites
+from quantax.sites import Chain, Sites
 
 from _dtype import use_dtype
 
@@ -199,6 +199,28 @@ def test_spin_sector_models_fermion_ref_forward_matches_call(
             chain.step(fn(np.asarray(chain.s)), mode)
 
 
+@pytest.mark.parametrize("model_cls", [GeneralDet, RestrictedDet, UnrestrictedDet])
+def test_sublattice_det_ref_forward_matches_call(x64, model_cls):
+    # The updates take the rows of the translated seed orbitals, with the signs of the
+    # anti-periodic boundary.
+    use_dtype(jnp.float64)
+    L = 6
+    Chain(L, -1, "spinful_fermion", (3, 3))
+    model = model_cls(sublattice=(2,), dtype=jnp.float64)
+    if model_cls is GeneralDet:
+        mode, pad_mode = {"nflips": 2}, {"nflips": 4}
+    else:
+        mode = {"nflips_up": 2, "nflips_dn": 2}
+        pad_mode = {"nflips_up": 4, "nflips_dn": 4}
+
+    rng = np.random.default_rng(4)
+    s = -np.ones(2 * L)
+    s[[0, 2, 3, 7, 8, 10]] = 1
+    chain = _Chain(model, jnp.asarray(s), pad_mode)
+    for step in range(20):
+        chain.step(_random_fermion_hop(rng, np.asarray(chain.s), step % 2, L), mode)
+
+
 @pytest.mark.parametrize("model_cls", [GeneralDet, GeneralPf])
 def test_spin_multihop_chain_matches_call(model_cls, x64):
     # Multi-hop updates (nflips=4) must stay exact after the internal index
@@ -220,7 +242,7 @@ def test_spin_multihop_chain_matches_call(model_cls, x64):
 @pytest.mark.parametrize("model_cls", [GeneralDet, GeneralPf])
 def test_spin_flip_chain_matches_call(model_cls, x64):
     # Without Sz conservation, spin flips (LocalFlip, sigma_x terms in Oloc) change
-    # the number of up spins, and with it the fermion_inverse_sign of __call__.
+    # the number of up spins, i.e. partons hop between the two spin species.
     use_dtype(jnp.float64)
     Sites(6, particle_type="spin")
     rng = np.random.default_rng(3)

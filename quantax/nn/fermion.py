@@ -90,35 +90,69 @@ def permute_sign(
     return 1 - 2 * (parity % 2)
 
 
-def fermion_inverse_sign(s: jax.Array) -> jax.Array:
+def fermion_inverse_sign(s: jax.Array) -> jax.Array | int:
     r"""
     Usual fermion ordering goes from site 0 to site N-1, while QuSpin orders from
     site N-1 to site 0. This function computes the sign difference between these two
-    orderings.
+    orderings, which is :math:`(-1)^{n(n-1)/2}` for :math:`n` fermions.
 
-    For spins, the counted fermions are the spin-up partons, so the sign changes under
-    spin flips. Together with the spin-up-first mode order of `fermion_idx`, it makes
-    a mean-field amplitude the site-ordered Gutzwiller projection times the
-    single-site gauge sign :math:`(-1)^{\sum_{i \in \uparrow} i}`.
+    For spins, every site holds exactly one parton, so :math:`n` is the number of sites
+    and the sign is the same for all configurations.
     """
-    n_el = jnp.sum(s > 0).astype(jnp.int32)
+    if get_sites().is_fermion:
+        n_el = jnp.sum(s > 0).astype(jnp.int32)
+    else:
+        n_el = s.shape[-1]
     return (-1) ** (n_el * (n_el - 1) // 2)
+
+
+def _transpose_exchanges(n: jax.Array) -> jax.Array:
+    """
+    The number of fermion exchanges to change the order of the entries of a matrix from
+    (row, column) to (column, row), where ``n`` is the number of fermions in each entry.
+    """
+    # the fermions in later rows and earlier columns, which each entry has to pass
+    n_pass = jnp.cumulative_sum(n[::-1], axis=0, include_initial=True)[-2::-1]
+    n_pass = jnp.cumulative_sum(n_pass, axis=1, include_initial=True)[:, :-1]
+    return jnp.sum(n * n_pass)
 
 
 def fermion_reorder_sign(s: jax.Array) -> jax.Array:
     """
-    Compute the sign difference between two fermionic orderings, one having channel dimension
-    first, the other having channel dimension last.
+    Compute the sign difference between two fermionic orderings, (spin, channel, spatial)
+    and (spatial, channel, spin), where the last index runs fastest. The first one is the
+    ordering of `fermion_idx`. The channels are the sites in a unit cell, i.e. the first
+    axis of `~quantax.sites.Lattice.shape`, and there is only one channel without a
+    lattice.
+
+    For spins, every site holds exactly one parton. The two modes of a site are adjacent
+    in (spatial, channel, spin), so spin operators have no fermion sign in this ordering.
     """
     sites = get_sites()
-    nchannels = 2 if sites.is_spinful else 1
-    if isinstance(sites, Lattice):
-        nchannels *= sites.shape[0]
-    s = s.reshape(nchannels, -1)
-    s = jnp.where(s > 0, 1, 0).astype(jnp.int32)
+    nspins = 2 if sites.is_spinful else 1
+    nchannels = sites.shape[0] if isinstance(sites, Lattice) else 1
+    if not sites.is_fermion:
+        s = jnp.concatenate([s, -s])
+    n = jnp.where(s > 0, 1, 0).astype(jnp.int32).reshape(nspins, nchannels, -1)
 
-    n_el = jnp.cumulative_sum(s[::-1], axis=0, include_initial=True)[-2::-1]
-    n_el = jnp.cumulative_sum(n_el, axis=1, include_initial=True)[:, :-1]
-    n_exchange = jnp.sum(s * n_el)
-    sign = 1 - 2 * (n_exchange % 2)
+    # (spin, channel, spatial) -> (channel, spatial, spin)
+    n_exchange = _transpose_exchanges(n.reshape(nspins, -1))
+    # (channel, spatial, spin) -> (spatial, channel, spin)
+    n_exchange += _transpose_exchanges(jnp.sum(n, axis=0))
+    return (1 - 2 * (n_exchange % 2)).astype(jnp.int32)
+
+
+def ordering_sign(s: jax.Array) -> jax.Array | int:
+    """
+    The sign from the mode ordering of `fermion_idx`, in which the mean-field amplitudes
+    are computed, to the ordering used by the operators. A wavefunction computed from the
+    occupied modes of `fermion_idx` should be multiplied by this sign.
+
+    Fermion operators only have the reversed ordering of QuSpin, given by
+    `fermion_inverse_sign`. Spin operators have no fermion signs, which requires the two
+    parton modes of each site to be adjacent, so `fermion_reorder_sign` is also included.
+    """
+    sign = fermion_inverse_sign(s)
+    if not get_sites().is_fermion:
+        sign = sign * fermion_reorder_sign(s)
     return sign

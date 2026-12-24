@@ -20,6 +20,7 @@ from quantax.nn import (
     permute_sign,
     fermion_inverse_sign,
     fermion_reorder_sign,
+    ordering_sign,
 )
 
 
@@ -168,25 +169,27 @@ def test_permute_sign_spin_exchange_and_flip():
 # ---------- fermion_inverse_sign ----------
 
 
-def test_fermion_inverse_sign_matches_reversal_parity():
+@pytest.mark.parametrize("particle_type", ["spinless_fermion", "spin"])
+def test_fermion_inverse_sign_matches_reversal_parity(particle_type):
     # QuSpin labels mode i as N-1-i, so its ordering of the occupied modes is the
-    # reverse of the usual one.
-    Chain(5, particle_type="spinless_fermion")
-    s = _all_configs(5)
+    # reverse of the usual one. Spins have one parton per site, in 2N modes.
+    Chain(6, particle_type=particle_type)
+    s = _all_configs(6)
     sign = np.asarray(jax.jit(jax.vmap(fermion_inverse_sign))(s))
-    expected = [_parity(4 - np.flatnonzero(si > 0)) for si in s]
+    modes = np.concatenate([s, -s], axis=1) if particle_type == "spin" else s
+    expected = [_parity(-np.flatnonzero(m > 0)) for m in modes]
     np.testing.assert_array_equal(sign, expected)
 
 
 # ---------- fermion_reorder_sign ----------
 
 
-def _reorder_sign_reference(s, nchannels):
-    """Parity of the permutation of the occupied modes from channel-first order
-    (mode c * ncells + i) to channel-last order (mode i * nchannels + c)."""
-    ncells = s.size // nchannels
-    occ = np.flatnonzero(s > 0)
-    return _parity([(m % ncells) * nchannels + m // ncells for m in occ])
+def _reorder_sign_reference(s, nspins, nchannels):
+    """Parity of the permutation of the occupied modes from the order
+    (spin, channel, spatial) to (spatial, channel, spin)."""
+    shape = (nspins, nchannels, s.size // (nspins * nchannels))
+    spin, channel, spatial = np.unravel_index(np.flatnonzero(s > 0), shape)
+    return _parity(zip(spatial, channel, spin))
 
 
 def _two_site_chain(particle_type):
@@ -194,19 +197,52 @@ def _two_site_chain(particle_type):
 
 
 @pytest.mark.parametrize(
-    "make_sites, nchannels",
+    "make_sites, nspins, nchannels",
     [
-        # the channels are (spin, sublattice) on lattices with several sites per cell
-        (lambda: _two_site_chain("spinful_fermion"), 4),
-        (lambda: _two_site_chain("spinless_fermion"), 2),
-        # without a lattice the channels are the spins only
-        (lambda: Sites(4, particle_type="spinful_fermion"), 2),
+        # the channels are the sublattices of lattices with several sites per cell
+        (lambda: _two_site_chain("spinful_fermion"), 2, 2),
+        (lambda: _two_site_chain("spinless_fermion"), 1, 2),
+        (lambda: _two_site_chain("spin"), 2, 2),
+        # without a lattice there is only one channel
+        (lambda: Sites(4, particle_type="spinful_fermion"), 2, 1),
+        (lambda: Sites(5, particle_type="spin"), 2, 1),
     ],
-    ids=["two_site_spinful", "two_site_spinless", "sites_spinful"],
+    ids=[
+        "two_site_spinful",
+        "two_site_spinless",
+        "two_site_spin",
+        "sites_spinful",
+        "sites_spin",
+    ],
 )
-def test_fermion_reorder_sign_matches_brute_force(make_sites, nchannels):
+def test_fermion_reorder_sign_matches_brute_force(make_sites, nspins, nchannels):
     sites = make_sites()
-    s = _all_configs(sites.Nmodes)
+    if sites.is_fermion:
+        s = modes = _all_configs(sites.Nmodes)
+    else:
+        # one parton per site
+        s = _all_configs(sites.Nsites)
+        modes = np.concatenate([s, -s], axis=1)
     sign = np.asarray(jax.jit(jax.vmap(fermion_reorder_sign))(s))
-    expected = [_reorder_sign_reference(si, nchannels) for si in s]
+    expected = [_reorder_sign_reference(m, nspins, nchannels) for m in modes]
+    np.testing.assert_array_equal(sign, expected)
+
+
+# ---------- ordering_sign ----------
+
+
+@pytest.mark.parametrize("particle_type", ["spin", "spinful_fermion"])
+def test_ordering_sign_matches_brute_force(particle_type):
+    # Operators use the reversed order of the modes. For spins, the two parton modes
+    # of a site are also adjacent.
+    sites = _two_site_chain(particle_type)
+    s = modes = _all_configs(sites.Nmodes if sites.is_fermion else sites.Nsites)
+    if not sites.is_fermion:
+        modes = np.concatenate([s, -s], axis=1)
+    sign = np.asarray(jax.jit(jax.vmap(ordering_sign))(s))
+    if sites.is_fermion:
+        expected = [_parity(-np.flatnonzero(m > 0)) for m in modes]
+    else:
+        idx = [np.unravel_index(np.flatnonzero(m > 0), (2, 2, 3)) for m in modes]
+        expected = [_parity(zip(-x, -channel, -spin)) for spin, channel, x in idx]
     np.testing.assert_array_equal(sign, expected)

@@ -12,7 +12,13 @@ from ..symmetry import Translation, TransND
 from ..symmetry.symmetry import _permutation_sign
 from ..global_defs import get_lattice, get_sites, get_subkeys, PARTICLE_TYPE
 from ..utils import PsiArray, LogArray
-from .fermion_mf import MF_Internal, _standardize_sublattice, _get_pair_indices
+from .fermion_mf import (
+    MF_Internal,
+    GeneralPf,
+    BCS,
+    _standardize_sublattice,
+    _get_pair_indices,
+)
 
 
 def _get_jastrow_index(sublattice: tuple[int, ...] | None) -> NDArray[np.int32]:
@@ -127,6 +133,25 @@ def _sublattice_symm(
     return TransND(tuple(int(x) for x in sector))
 
 
+def _check_paired_spins(sublattice: tuple[int, ...]) -> None:
+    """
+    Reject the paired states of spins which change the sign under a translation by the
+    sublattice size. The pairing is invariant, but the translation along an axis with n
+    sublattice cells permutes the N partons in N/n cycles of the length n.
+    """
+    lattice = get_lattice()
+    N = lattice.Nsites
+    for axis, (L, size) in enumerate(zip(lattice.shape[1:], sublattice)):
+        n = L // size
+        if n % 2 == 0 and (N // n) % 2 == 1:
+            raise ValueError(
+                f"The paired state of {N} spins with the sublattice {sublattice} "
+                f"changes the sign under the translation by {size} sites along the axis "
+                f"{axis}, instead of being invariant as needed by `use_sublattice=True`. "
+                f"Use a `fermion_mf` with the sublattice size {2 * size} along this axis."
+            )
+
+
 class GeneralJastrowMF(RefModel):
     r"""
     A fermionic mean-field state multiplied by a generalized (neural-network) Jastrow
@@ -179,14 +204,17 @@ class GeneralJastrowMF(RefModel):
         :param fermion_mf:
             The mean-field state :math:`\psi_\mathrm{mf}(n)`, e.g. a fermionic
             mean-field wavefunction. With ``use_sublattice=True`` it should have a
-            ``sublattice``, e.g. `~quantax.model.GeneralPf` and
-            `~quantax.model.BCS`.
+            ``sublattice``, e.g. `~quantax.model.GeneralPf`, `~quantax.model.BCS`,
+            and `~quantax.model.GeneralDet`.
 
         :param use_sublattice:
             Whether to symmetrize the product over the translations within one
             sublattice cell of ``fermion_mf``, default to False. A sublattice of the
             whole lattice sums over all translations. This needs periodic or
-            anti-periodic boundaries along all axes.
+            anti-periodic boundaries along all axes, and a mean-field state invariant
+            under the translations by the sublattice sizes. The `~quantax.model.GeneralPf`
+            and `~quantax.model.BCS` of spins which change the sign instead, see their
+            ``sublattice``, are rejected.
 
         :param subsector:
             The sector :math:`q` of the translations within one sublattice cell
@@ -207,6 +235,8 @@ class GeneralJastrowMF(RefModel):
                     "translations of the whole lattice."
                 )
             self._symm = _sublattice_symm(sublattice, subsector)
+            if not get_sites().is_fermion and isinstance(fermion_mf, (GeneralPf, BCS)):
+                _check_paired_spins(sublattice)
         else:
             if np.any(np.asarray(subsector) != 0):
                 raise ValueError("`subsector` needs `use_sublattice=True`.")

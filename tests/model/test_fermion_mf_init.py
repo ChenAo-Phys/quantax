@@ -4,7 +4,8 @@ Construction-level tests for the mean-field models in ``quantax.model.fermion_mf
 These complement the amplitude-level checks in ``test_fermion_mf_call.py`` and
 ``test_fermion_mf_ref.py`` by pinning the parameter-init logic: the random default
 parameters, the storage of complex parameters as real numbers, the
-sublattice-constrained pairing matrices, and the input-validation error paths.
+sublattice-constrained orbitals and pairing matrices, and the input-validation error
+paths.
 """
 
 import numpy as np
@@ -26,6 +27,7 @@ from quantax.model import (
 from quantax.model.fermion_mf import (
     _get_pair_indices,
     _get_boundary_sign,
+    _translate_orbitals,
 )
 
 
@@ -156,6 +158,22 @@ def test_default_parameters_follow_the_dtypes():
             _assert_standard_normal(x.imag * np.sqrt(2))
 
 
+def test_default_seed_orbitals_follow_the_particle_number():
+    # With a sublattice of 4 cells the seeds have the standard deviation sqrt(e / n) of
+    # n particles, not of the n / 4 seeds, whose variance would be 4 times larger.
+    _spinful_chain(16, (8, 8))
+    model = GeneralDet(sublattice=(4,))
+    assert model.U.shape == (32, 4)
+    _assert_standard_normal(np.asarray(model.U) / np.sqrt(np.e / 16))
+    model = RestrictedDet(sublattice=(4,))
+    assert model.U.shape == (16, 2)
+    _assert_standard_normal(np.asarray(model.U) / np.sqrt(np.e / 8))
+    model = UnrestrictedDet(sublattice=(4,))
+    assert [U.shape for U in model.U] == [(16, 2), (16, 2)]
+    for U in model.U:
+        _assert_standard_normal(np.asarray(U) / np.sqrt(np.e / 8))
+
+
 # --------------------------------------------------------------------------- #
 # complex parameters stored as real numbers (real dtype, complex out_dtype)
 # --------------------------------------------------------------------------- #
@@ -166,6 +184,9 @@ def _cplx(rng, shape):
 # model factories on a (2, 2) spinful 4-site chain: Nfmodes = 8, Ntotal = 4
 _REAL_TO_CPL_CASES = {
     "generaldet": lambda rng, **kw: GeneralDet(U=_cplx(rng, (8, 4)), **kw),
+    "generaldet-sublattice": lambda rng, **kw: GeneralDet(
+        U=_cplx(rng, (8, 2)), sublattice=(2,), **kw
+    ),
     "restricteddet": lambda rng, **kw: RestrictedDet(U=_cplx(rng, (4, 2)), **kw),
     "unrestricteddet": lambda rng, **kw: UnrestrictedDet(
         U=(_cplx(rng, (4, 2)), _cplx(rng, (4, 2))), **kw
@@ -209,6 +230,11 @@ def test_real_dtype_complex_out_dtype_stores_real_and_imag(case):
 # wrong parameter shapes on a (2, 2) spinful 4-site chain: Nfmodes = 8, Ntotal = 4
 _WRONG_SHAPES = {
     "generaldet": (lambda: GeneralDet(U=jnp.zeros((8, 3))), "Expected U"),
+    # with a sublattice U holds the seeds instead of all orbitals
+    "generaldet-sublattice": (
+        lambda: GeneralDet(U=jnp.zeros((8, 4)), sublattice=(2,)),
+        r"shape \(8, 2\)",
+    ),
     "restricteddet": (lambda: RestrictedDet(U=jnp.zeros((4, 3))), "Expected U"),
     "unrestricteddet-up": (
         lambda: UnrestrictedDet(U=(jnp.zeros((4, 3)), jnp.zeros((4, 2)))),
@@ -277,6 +303,120 @@ def test_rejects_unsupported_system(case):
 
 
 # --------------------------------------------------------------------------- #
+# determinants: sublattice constraint
+# --------------------------------------------------------------------------- #
+def _column_permutation(U, lattice, axis, step):
+    """
+    The matrix P with T U = U P, for the translation T c^†_i T^-1 = phi_i c^†_g(i) by
+    ``step`` sites along ``axis``, with phi_i = b across the boundary b. The entries of
+    P are +-1 for the columns of T U that are +- a column of U, and 0 otherwise.
+    """
+    nspins = U.shape[0] // lattice.Nsites
+    x = lattice.xyz_from_index[:, 1 + axis] + step
+    phi = np.where(x >= lattice.shape[1 + axis], lattice.boundary[axis], 1)
+    TU = np.zeros_like(U)
+    g = _translation(lattice, axis, step, nspins)
+    TU[g] = np.tile(phi, nspins)[:, None] * U
+    same = (U[:, :, None] == TU[:, None, :]).all(axis=0)
+    opposite = (U[:, :, None] == -TU[:, None, :]).all(axis=0)
+    return same.astype(int) - opposite.astype(int)
+
+
+@pytest.mark.parametrize(
+    "make_lattice, sublattice",
+    [
+        (lambda *a: Grid((4, 4), (1, 1), *a), (2, 2)),
+        (lambda *a: Grid((4, 6), (-1, 1), *a), (2, 3)),
+        (lambda *a: Grid((4, 6), (-1, -1), *a), (4, 3)),
+        # an open axis has no translations
+        (lambda *a: Grid((2, 8), (0, -1), *a), (2, 2)),
+        # two sites per unit cell are two positions of every sublattice cell
+        (
+            lambda *a: Lattice([4, 2], np.eye(2), [[0, 0], [0.5, 0.5]], (1, -1), *a),
+            (2, 1),
+        ),
+    ],
+    ids=["pbc", "apbc-pbc", "apbc", "open-apbc", "two-site-cell"],
+)
+def test_sublattice_orbitals_are_translated_seeds(make_lattice, sublattice):
+    # The columns of U_full are the seeds and their translations, so a translation by a
+    # sublattice size permutes them up to the boundary signs, with an even signed
+    # permutation, and a shorter one doesn't.
+    lattice = make_lattice(PARTICLE_TYPE.spinful_fermion, (8, 4))
+    models = [GeneralDet(sublattice=sublattice), UnrestrictedDet(sublattice=sublattice)]
+    ncells = lattice.ncells // int(np.prod(sublattice))
+    assert models[0].U.shape == (2 * lattice.Nsites, 12 // ncells)
+    assert [U.shape[1] for U in models[1].U] == [8 // ncells, 4 // ncells]
+
+    for model in models:
+        # UnrestrictedDet has the block-diagonal orbitals of its two determinants
+        fulls = [np.asarray(U) for U in _full_matrices(model)]
+        for U, w in zip(fulls, jax.tree.leaves(model.U)):
+            np.testing.assert_array_equal(U[:, : w.shape[1]], w)
+        for axis, size in enumerate(sublattice):
+            if lattice.boundary[axis] == 0:
+                continue
+            for step in range(1, size + 1):
+                Ps = [_column_permutation(U, lattice, axis, step) for U in fulls]
+                for P in Ps:
+                    is_perm = np.array_equal(P @ P.T, np.eye(len(P)))
+                    # a translation by the whole axis is trivial for any orbitals
+                    assert is_perm == (step == size)
+            if size != lattice.shape[1 + axis]:
+                assert np.prod([np.linalg.det(P) for P in Ps]) == pytest.approx(1)
+
+
+@pytest.mark.parametrize(
+    "L, sublattice, boundary, N, eigenvalue",
+    [
+        # a cycle of an even number of cells is odd, and the boundary sign makes it even
+        (8, 2, 1, 4, -1),
+        (8, 2, -1, 4, 1),
+        (8, 2, 1, 8, 1),
+        # a cycle of an odd number of cells is even
+        (6, 2, 1, 3, 1),
+        (6, 2, -1, 3, -1),
+    ],
+)
+def test_sublattice_rejects_translation_odd_det(L, sublattice, boundary, N, eigenvalue):
+    # The determinant is multiplied by the determinant of the permutation of its
+    # orbitals under a translation, and a sublattice needs an invariant state.
+    lattice = Chain(L, boundary, PARTICLE_TYPE.spinless_fermion, N)
+    w = np.random.default_rng(0).standard_normal((L, N * sublattice // L))
+    U = np.asarray(_translate_orbitals(jnp.asarray(w), (sublattice,)))
+    P = _column_permutation(U, lattice, 0, sublattice)
+    assert np.linalg.det(P) == pytest.approx(eigenvalue)
+    if eigenvalue == 1:
+        assert GeneralDet(sublattice=(sublattice,)).U.shape == w.shape
+    else:
+        with pytest.raises(ValueError, match="change the sign under the translation"):
+            GeneralDet(sublattice=(sublattice,))
+
+
+def test_sublattice_checks_the_product_of_dets(new_system):
+    # Two determinants that both change the sign have an invariant product. A
+    # sublattice of the whole lattice has no translations to check.
+    Chain(8, 1, PARTICLE_TYPE.spinful_fermion, (4, 4))
+    assert RestrictedDet(sublattice=(2,)).U.shape == (8, 1)
+    assert UnrestrictedDet(sublattice=(2,)).U[0].shape == (8, 1)
+    new_system()
+    Chain(8, 1, PARTICLE_TYPE.spinful_fermion, (4, 8))
+    with pytest.raises(ValueError, match="change the sign under the translation"):
+        UnrestrictedDet(sublattice=(2,))
+    new_system()
+    Chain(6, -1, PARTICLE_TYPE.spinless_fermion, 3)
+    assert GeneralDet(sublattice=(6,)).U.shape == (6, 3)
+
+
+def test_sublattice_cells_divide_the_particle_number():
+    # each determinant needs a whole number of seeds, not only their product
+    _spinful_chain(6, (4, 2))
+    assert GeneralDet(sublattice=(2,)).U.shape == (12, 2)
+    with pytest.raises(ValueError, match="3 cells.* got 4"):
+        UnrestrictedDet(sublattice=(2,))
+
+
+# --------------------------------------------------------------------------- #
 # Pfaffian families: sublattice constraint
 # --------------------------------------------------------------------------- #
 def _assert_translation_invariant(F_full, L, shift_sites=2):
@@ -342,13 +482,16 @@ def test_sublattice_is_a_sequence_of_sizes():
     _spinful_chain(6, (3, 3))
     assert GeneralPf(sublattice=[2]).sublattice == (2,)
     assert BCS(sublattice=(3,)).sublattice == (3,)
-    assert GeneralPf().sublattice is None
-    for sublattice in [2, (2, 2), Translation([2])]:
-        with pytest.raises(ValueError, match="sequence of the sublattice sizes"):
-            GeneralPf(sublattice=sublattice)
-    for sublattice in [(4,), (0,), (-2,)]:
-        with pytest.raises(ValueError, match="divide the lattice shape"):
-            GeneralPf(sublattice=sublattice)
+    for cls in [GeneralDet, RestrictedDet, UnrestrictedDet]:
+        assert cls(sublattice=[2]).sublattice == (2,)
+    for cls in [GeneralPf, GeneralDet]:
+        assert cls().sublattice is None
+        for sublattice in [2, (2, 2), Translation([2])]:
+            with pytest.raises(ValueError, match="sequence of the sublattice sizes"):
+                cls(sublattice=sublattice)
+        for sublattice in [(4,), (0,), (-2,)]:
+            with pytest.raises(ValueError, match="divide the lattice shape"):
+                cls(sublattice=sublattice)
 
 
 def test_sublattice_spans_an_open_axis():
