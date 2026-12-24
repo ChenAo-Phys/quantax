@@ -818,6 +818,10 @@ _TWISTED = {
         dict(particle_type="spinless_fermion", Nparticles=2),
         lambda p: tV(V=1.3, t=p, t_neighbor=_AXES),
     ),
+    "hubbard_charge": (
+        dict(particle_type="spinful_fermion", Nparticles=(1, 1)),
+        lambda p: Hubbard(U=3.0, t=p, neighbor=_AXES, twist_charge=True),
+    ),
 }
 
 
@@ -826,7 +830,8 @@ def test_antiunitary_symmetries_of_twisted_hamiltonians(case, x64):
     # Twists of both axes of a torus, given as phases of the couplings along the
     # directions, with the opposite twists for spin-down fermions. The inversion of
     # the lattice, the exchange of the spins and K all reverse the twists, so the
-    # first two are only symmetries when followed by K.
+    # first two are only symmetries when followed by K. The exchange of the spins
+    # keeps the twists of the charge, so it is then only a symmetry without K.
     use_dtype(jnp.complex128)
     system, model = _TWISTED[case]
     Grid([3, 3], **system)
@@ -842,7 +847,10 @@ def test_antiunitary_symmetries_of_twisted_hamiltonians(case, x64):
         return np.abs(P(H @ psi) - H @ P(psi)).max()
 
     symms = {Flip([0, 1], conj=True): Flip([0, 1])}
-    if system["particle_type"] == "spinful_fermion":
+    if case == "hubbard_charge":
+        assert commutator(SpinInverse()) < 1e-12
+        assert commutator(SpinInverse(conj=True)) > 0.1
+    elif system["particle_type"] == "spinful_fermion":
         symms[SpinInverse(conj=True)] = SpinInverse()
     for antiunitary, unitary in symms.items():
         assert commutator(antiunitary) < 1e-12

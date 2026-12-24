@@ -95,11 +95,15 @@ A fermion taken once around an axis of :math:`L` cells picks up
 :math:`e^{i \theta / L}`, and the lattice keeps its translation symmetry. This
 needs a complex default data type.
 
-In `Hubbard` and `tJ`, spin-down fermions hop with the conjugate amplitudes, so
-they have the opposite twist :math:`-\theta`. The spin inversion and an inversion
-of the twisted axes then remain symmetries when followed by the complex
-conjugation, see the ``conj`` of `~quantax.symmetry.SpinInverse` and
-`~quantax.symmetry.Flip`.
+In `Hubbard` and `tJ`, spin-down fermions hop with the conjugate amplitudes by
+default, so they have the opposite twist :math:`-\theta`, which is a twist of the
+spin. The spin inversion and an inversion of the twisted axes then remain symmetries
+when followed by the complex conjugation, see the ``conj`` of
+`~quantax.symmetry.SpinInverse` and `~quantax.symmetry.Flip`. With
+``twist_charge=True``, spin-down fermions hop with the same amplitudes and have the
+same twist :math:`\theta`, which is a twist of the charge. The spin inversion is then
+a symmetry without the complex conjugation, and the inversion of the twisted axes
+still needs it.
 
 .. code-block:: python
 
@@ -116,6 +120,9 @@ conjugation, see the ``conj`` of `~quantax.symmetry.SpinInverse` and
     theta = np.array([0.5, -0.2])
     t = np.exp(1j * theta / 4)
     H = Hubbard(U=8.0, t=t, neighbor=[[1, 0], [0, 1]])
+
+    # the same twists for both spins
+    H_charge = Hubbard(U=8.0, t=t, neighbor=[[1, 0], [0, 1]], twist_charge=True)
 
     # with real hoppings the directions are the same bonds as the neighbor shell
     H1 = Hubbard(U=8.0, t=1.0, neighbor=1)

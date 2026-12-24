@@ -200,14 +200,16 @@ def _hoppings(
     return hoppings
 
 
-def _hop(i: int, j: int, t: float | complex) -> Operator:
+def _hop(i: int, j: int, t: float | complex, twist_charge: bool) -> Operator:
     """
     Hopping of spinful fermions on the bond (i, j) with the amplitude ``t``, which is
-    conjugated for spin-down fermions.
+    conjugated for spin-down fermions unless ``twist_charge``.
     """
-    t_dn = t.conjugate()
-    hop_up = t * create_u(i) @ annihilate_u(j) + t_dn * create_u(j) @ annihilate_u(i)
-    hop_dn = t_dn * create_d(i) @ annihilate_d(j) + t * create_d(j) @ annihilate_d(i)
+    t_conj = t.conjugate()
+    t_dn, t_dn_conj = (t, t_conj) if twist_charge else (t_conj, t)
+    hop_up = t * create_u(i) @ annihilate_u(j) + t_conj * create_u(j) @ annihilate_u(i)
+    hop_dn = t_dn * create_d(i) @ annihilate_d(j)
+    hop_dn += t_dn_conj * create_d(j) @ annihilate_d(i)
     return hop_up + hop_dn
 
 
@@ -215,6 +217,7 @@ def Hubbard(
     U: float,
     t: complex | Sequence[complex] = 1.0,
     neighbor: _Neighbor = 1,
+    twist_charge: bool = False,
 ) -> Operator:
     r"""
     Hubbard Hamiltonian
@@ -227,8 +230,9 @@ def Hubbard(
         The hopping amplitude of each kind of bonds in ``neighbor``. A complex
         :math:`t_n` needs bonds given by directions. It is the amplitude of
         :math:`c_{i↑}^† c_{j↑}` on the bond from the site i to the site j, and
-        spin-down fermions hop with its conjugate. The hoppings across anti-periodic
-        boundaries also carry the sign of the boundary.
+        spin-down fermions hop with its conjugate, or with the same amplitude if
+        ``twist_charge``. The hoppings across anti-periodic boundaries also carry the
+        sign of the boundary.
 
     :param neighbor:
         The bonds of each hopping amplitude, given as neighbor shells or as
@@ -250,6 +254,16 @@ def Hubbard(
         on the nearest-neighbor bonds of a square lattice, which are the twisted
         boundary conditions with the twist :math:`L_x \phi_x` around the x axis.
         This needs a complex default data type.
+
+    :param twist_charge:
+        Whether the phases of complex amplitudes twist the charge instead of the
+        spin, default to False. It has no effect on real amplitudes.
+
+        - False: spin-down fermions hop with :math:`t_n^*`, so the two spins have
+          opposite twists.
+        - True: spin-down fermions hop with :math:`t_n`, i.e. :math:`t_n^*` is
+          replaced by :math:`t_n` in the Hamiltonian above, so the two spins have
+          the same twist.
     """
     sites = get_sites()
     if sites.particle_type != PARTICLE_TYPE.spinful_fermion:
@@ -258,7 +272,7 @@ def Hubbard(
         )
 
     hoppings = _hoppings(t, neighbor, "neighbor")
-    terms = [-_hop(i, j, amplitude) for i, j, amplitude in hoppings]
+    terms = [-_hop(i, j, amplitude, twist_charge) for i, j, amplitude in hoppings]
     terms += [U * (number_u(i) @ number_d(i)) for i in range(sites.Nsites)]
     return sum(terms, Operator([]))
 
@@ -268,6 +282,7 @@ def tJ(
     J_neighbor: _Neighbor = 1,
     t: complex | Sequence[complex] = 1.0,
     t_neighbor: _Neighbor = 1,
+    twist_charge: bool = False,
 ) -> Operator:
     r"""
     t-J Hamiltonian
@@ -283,7 +298,8 @@ def tJ(
         :math:`t`. A real :math:`J_m` multiplies all of them, with its sign. A spin
         flip moves a spin-up against a spin-down fermion, so with the phase
         :math:`e^{i \phi}` of the hopping on a bond, e.g. of a twist, the exchange
-        on the bond has the phase :math:`e^{2 i \phi}`.
+        on the bond has the phase :math:`e^{2 i \phi}`. With ``twist_charge`` the
+        phases of the two fermions cancel, and the exchange stays real.
 
     :param J_neighbor:
         The bonds of each exchange, neighbor shells or directions, as the
@@ -296,6 +312,11 @@ def tJ(
     :param t_neighbor:
         The bonds of each hopping amplitude, neighbor shells or directions, as the
         ``neighbor`` of `Hubbard`.
+
+    :param twist_charge:
+        Whether the phases of complex hopping amplitudes twist the charge instead of
+        the spin, default to False, as the ``twist_charge`` of `Hubbard`. It only
+        changes the hoppings, and ``J`` is always used as given.
     """
     sites = get_sites()
     if sites.particle_type != PARTICLE_TYPE.spinful_fermion:
@@ -304,7 +325,7 @@ def tJ(
         )
 
     hoppings = _hoppings(t, t_neighbor, "t_neighbor")
-    terms = [-_hop(i, j, amplitude) for i, j, amplitude in hoppings]
+    terms = [-_hop(i, j, amplitude, twist_charge) for i, j, amplitude in hoppings]
 
     for Jn, bonds, _ in _neighbor_bonds(J, J_neighbor, ("J", "J_neighbor")):
         # a complex exchange is the amplitude of the spin flips, and its modulus the

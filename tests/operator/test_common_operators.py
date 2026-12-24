@@ -550,16 +550,20 @@ def test_real_exchange_of_complex_type_in_real_dtype():
 # twist, and a spin flip S^+_r S^-_{r + v}, which moves a spin-up against a spin-down
 # fermion, gets exp(2 i phi.v). With c_r = exp(i phi.r) d_r this is the gauge
 # transformation G = exp[i sum_r phi.r (n_{r,up} - n_{r,dn})] of the fermions d_r
-# with the boundary condition d_{r + L} = exp(i theta) d_r.
+# with the boundary condition d_{r + L} = exp(i theta) d_r. With twist_charge both
+# spins have the same twist, so G has n_{r,up} + n_{r,dn} and the spin flips no phase.
 
 
-def _twist_gauge(phi: np.ndarray) -> np.ndarray:
-    """The diagonal of G = exp[i sum_r phi.r (n_{r,up} - n_{r,dn})] in the basis."""
+def _twist_gauge(phi: np.ndarray, twist_charge: bool = False) -> np.ndarray:
+    """
+    The diagonal of G = exp[i sum_r phi.r (n_{r,up} -+ n_{r,dn})] in the basis, with
+    the plus sign for ``twist_charge``.
+    """
     lattice = qtx.get_lattice()
     s = _basis_configs() > 0
     x = lattice.xyz_from_index[:, 1:] @ phi
     if s.shape[1] == 2 * lattice.Nsites:
-        x = np.concatenate([x, -x])
+        x = np.concatenate([x, x if twist_charge else -x])
     return np.exp(1j * (s @ x))
 
 
@@ -594,7 +598,28 @@ _TWIST_CASES = {
             t_neighbor=_RING_DIRECTIONS,
         ),
     ),
+    "hubbard_charge": (
+        lambda b: Chain(5, b, PT.spinful_fermion, Nparticles=(2, 1)),
+        lambda p: Hubbard(
+            U=3.0,
+            t=[0.8 * p, 0.3 * p**2],
+            neighbor=_RING_DIRECTIONS,
+            twist_charge=True,
+        ),
+    ),
+    # the spin flips of the exchange have no phase
+    "tJ_charge": (
+        _tJ_chain,
+        lambda p: tJ(
+            J=[0.6, 0.2],
+            J_neighbor=_RING_DIRECTIONS,
+            t=[0.8 * p, 0.3 * p**2],
+            t_neighbor=_RING_DIRECTIONS,
+            twist_charge=True,
+        ),
+    ),
 }
+_CHARGE_CASES = ("hubbard_charge", "tJ_charge")
 
 
 @pytest.mark.parametrize("case", _TWIST_CASES)
@@ -605,7 +630,7 @@ def test_antiperiodic_boundary_is_the_twist_pi(x64, new_system, case):
     use_dtype(jnp.complex128)
     L = make_lattice(-1).Nsites
     H_apbc = dense(model(1.0))
-    gauge = _twist_gauge(np.array([np.pi / L]))
+    gauge = _twist_gauge(np.array([np.pi / L]), case in _CHARGE_CASES)
 
     new_system()
     use_dtype(jnp.complex128)
@@ -625,14 +650,14 @@ def test_twist_2pi_is_a_gauge_transformation(x64, case, boundary):
     # A full turn of the twist leaves the boundary condition unchanged, so it is the
     # gauge transformation G of the untwisted Hamiltonian. Its direction fixes the
     # one of the twist, the opposite twist of the spin-down fermions, and the double
-    # twist of the spin flips.
+    # twist of the spin flips, or the same twist of both spins with twist_charge.
     use_dtype(jnp.complex128)
     make_lattice, model = _TWIST_CASES[case]
     L = make_lattice(boundary).Nsites
     H = dense(model(1.0))
     H_twist = dense(model(np.exp(2j * np.pi / L)))
     assert not np.allclose(H_twist, H, atol=1e-3)
-    gauge = _twist_gauge(np.array([2 * np.pi / L]))
+    gauge = _twist_gauge(np.array([2 * np.pi / L]), case in _CHARGE_CASES)
     assert np.allclose(gauge[:, None] * H_twist * gauge.conj()[None, :], H, atol=1e-12)
     # the opposite twist needs the inverse transformation
     H_twist = dense(model(np.exp(-2j * np.pi / L)))
