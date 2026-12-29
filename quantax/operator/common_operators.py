@@ -20,6 +20,15 @@ from .site_operator import (
 )
 from ..global_defs import PARTICLE_TYPE, get_sites, get_lattice
 
+
+def _sum(terms: Sequence[Operator]) -> Operator:
+    """The sum of operators."""
+    total = Operator([])
+    for term in terms:
+        total += term  # in place, as `+` copies the growing sum for every term
+    return total
+
+
 # Neighbor shells (int) or directions (lattice vectors) of the bonds of each coupling
 _Neighbor = int | Sequence[int] | Sequence[Sequence[int]] | NDArray[np.integer]
 
@@ -67,15 +76,8 @@ def _neighbor_bonds(
     allow_complex: bool = True,
 ) -> list[tuple[float | complex, NDArray[np.int64], NDArray[np.int64]]]:
     """
-    Each coupling with its bonds (i, j) and their boundary signs, which are only
-    computed with ``need_sign`` and are 1 otherwise.
-
-    The dimension of ``neighbor`` tells neighbor shells from directions: an int or
-    a sequence of ints are neighbor shells, with one coupling for each of them, and
-    a sequence of sequences of ints are directions, see `_direction_bonds`. A single
-    coupling is shared by all the given directions. A neighbor shell has the bonds
-    of `~quantax.sites.Sites.get_neighbor`, which have no direction, so its coupling
-    must be real. A coupling of directions can be complex if ``allow_complex``.
+    Each coupling with its bonds (i, j) and their boundary signs, which are 1 without
+    ``need_sign``. See `Hubbard` for the format of ``coupling`` and ``neighbor``.
     """
     coupling_name, neighbor_name = names
     coupling_array = np.asarray(coupling)
@@ -167,7 +169,7 @@ def Heisenberg(
         for i, j in bonds.tolist():
             is_nn = msr and abs(sites.dist[i, j] - nn_dist) < 1e-6 * nn_dist
             terms.append(Jn * hij(i, j, -1 if is_nn else 1))
-    return sum(terms, Operator([]))
+    return _sum(terms)
 
 
 def Ising(h: float = 0.0, J: float = 1.0) -> Operator:
@@ -182,7 +184,7 @@ def Ising(h: float = 0.0, J: float = 1.0) -> Operator:
     neighbors = sites.get_neighbor()
     terms = [-h * sigma_x(i) for i in range(sites.Nmodes)]
     terms += [-J * (sigma_z(i) @ sigma_z(j)) for i, j in neighbors]
-    return sum(terms, Operator([]))
+    return _sum(terms)
 
 
 def _hoppings(
@@ -229,10 +231,9 @@ def Hubbard(
     :param t:
         The hopping amplitude of each kind of bonds in ``neighbor``. A complex
         :math:`t_n` needs bonds given by directions. It is the amplitude of
-        :math:`c_{i↑}^† c_{j↑}` on the bond from the site i to the site j, and
-        spin-down fermions hop with its conjugate, or with the same amplitude if
-        ``twist_charge``. The hoppings across anti-periodic boundaries also carry the
-        sign of the boundary.
+        :math:`c_{i↑}^† c_{j↑}` on the bond from the site i to the site j, see
+        ``twist_charge`` for the spin-down fermions. The hoppings across anti-periodic
+        boundaries also carry the sign of the boundary.
 
     :param neighbor:
         The bonds of each hopping amplitude, given as neighbor shells or as
@@ -261,9 +262,8 @@ def Hubbard(
 
         - False: spin-down fermions hop with :math:`t_n^*`, so the two spins have
           opposite twists.
-        - True: spin-down fermions hop with :math:`t_n`, i.e. :math:`t_n^*` is
-          replaced by :math:`t_n` in the Hamiltonian above, so the two spins have
-          the same twist.
+        - True: spin-down fermions hop with :math:`t_n`, so the two spins have the
+          same twist.
     """
     sites = get_sites()
     if sites.particle_type != PARTICLE_TYPE.spinful_fermion:
@@ -274,7 +274,7 @@ def Hubbard(
     hoppings = _hoppings(t, neighbor, "neighbor")
     terms = [-_hop(i, j, amplitude, twist_charge) for i, j, amplitude in hoppings]
     terms += [U * (number_u(i) @ number_d(i)) for i in range(sites.Nsites)]
-    return sum(terms, Operator([]))
+    return _sum(terms)
 
 
 def tJ(
@@ -293,13 +293,11 @@ def tJ(
         needs bonds given by directions. It is the amplitude of the spin flips
         :math:`\frac{1}{2} S^+_i S^-_j` on the bond from the site i to the site j,
         its conjugate the one of :math:`\frac{1}{2} S^-_i S^+_j`, and its modulus
-        the coupling of :math:`S^z_i S^z_j - \frac{1}{4} n_i n_j`, as for the
-        exchange :math:`J \propto t^2` of two fermions hopping with a complex
-        :math:`t`. A real :math:`J_m` multiplies all of them, with its sign. A spin
-        flip moves a spin-up against a spin-down fermion, so with the phase
-        :math:`e^{i \phi}` of the hopping on a bond, e.g. of a twist, the exchange
-        on the bond has the phase :math:`e^{2 i \phi}`. With ``twist_charge`` the
-        phases of the two fermions cancel, and the exchange stays real.
+        the coupling of :math:`S^z_i S^z_j - \frac{1}{4} n_i n_j`. A real :math:`J_m`
+        multiplies all of them, with its sign. If the hopping on a bond has the phase
+        :math:`e^{i \phi}`, e.g. of a twist, the corresponding exchange
+        :math:`J \propto t^2` has the phase :math:`e^{2 i \phi}`, or stays real with
+        ``twist_charge``.
 
     :param J_neighbor:
         The bonds of each exchange, neighbor shells or directions, as the
@@ -340,7 +338,7 @@ def tJ(
                 -Jz / 2 * (number_u(i) @ number_d(j) + number_d(i) @ number_u(j))
             )
 
-    return sum(terms, Operator([]))
+    return _sum(terms)
 
 
 def tV(
@@ -388,4 +386,4 @@ def tV(
         for i, j in bonds.tolist():
             terms.append(Vn * (number(i) @ number(j)))
 
-    return sum(terms, Operator([]))
+    return _sum(terms)

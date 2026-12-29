@@ -280,6 +280,15 @@ def test_isub_returns_self():
     assert np.allclose(dense(H), before - dense(sigma_z(0) @ sigma_z(1)))
 
 
+def test_adding_zero_copies():
+    # a sum starting from 0 doesn't change its first term
+    Chain(4, boundary=1)
+    op = sigma_z(0)
+    for total in (0 + op, op + 0, op - 0):
+        total += sigma_z(1)
+        assert len(op.op_list[0].strength) == 1
+
+
 # --- regressions for duplicate-term merging in __add__ / __iadd__ ---
 
 

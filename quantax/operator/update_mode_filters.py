@@ -10,11 +10,8 @@ DIAGONAL_OPS = frozenset({"I", "n", "z"})
 
 def none_filter(opstr: str, indices: Sequence[int]) -> dict[str, int]:
     """
-    A filter that assigns no update mode.
-
-    All operator terms are grouped together regardless of how many sites they
-    change, so the connected configurations are evaluated with a direct forward
-    pass rather than a reference (low-rank) update.
+    A filter that assigns no update mode, so that the connected configurations are
+    evaluated with a direct forward pass rather than a reference (low-rank) update.
 
     :param opstr:
         The operator string.
@@ -31,14 +28,9 @@ def none_filter(opstr: str, indices: Sequence[int]) -> dict[str, int]:
 def nflips_filter(opstr: str, indices: Sequence[int]) -> dict[str, int]:
     """
     A filter that assigns the number of flipped sites (``nflips``) as the update
-    mode.
-
-    ``nflips`` is the number of off-diagonal characters in ``opstr`` (everything
-    not in ``DIAGONAL_OPS``), which equals the number of single-site flips the
-    term applies to a configuration. Operator terms are then grouped by ``nflips``
-    so that a model supporting reference updates can size its low-rank update
-    accordingly. The ``"nflips"`` key is the update mode requested by such models
-    via ``required_update_modes``.
+    mode, i.e. the number of off-diagonal characters in ``opstr`` (everything not in
+    ``DIAGONAL_OPS``). It is requested via ``required_update_modes`` by models
+    supporting reference updates.
 
     :param opstr:
         The operator string.
@@ -59,9 +51,9 @@ def nflips_up_dn_filter(opstr: str, indices: Sequence[int]) -> dict[str, int]:
 
     ``nflips_up`` counts the off-diagonal characters in ``opstr`` (everything not
     in ``DIAGONAL_OPS``) acting on spin-up modes (index below ``Nsites``), and
-    ``nflips_dn`` the ones acting on spin-down modes. The two keys are the update
-    modes requested via ``required_update_modes`` by models whose low-rank updates
-    treat the two spin sectors separately (e.g. `~quantax.model.BCS`).
+    ``nflips_dn`` the ones acting on spin-down modes. They are requested via
+    ``required_update_modes`` by models treating the two spin sectors separately
+    (e.g. `~quantax.model.BCS`).
     This filter is only meaningful for spinful fermion systems.
 
     :param opstr:

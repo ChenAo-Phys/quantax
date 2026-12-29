@@ -707,7 +707,7 @@ class Operator:
         if isinstance(other, (int, float, complex)):
             if not np.isclose(other, 0.0):
                 raise ValueError("Constant shift is not implemented for Operator.")
-            return self
+            return Operator(copy.deepcopy(self.op_list))
 
         elif isinstance(other, Operator):
             op_list = copy.deepcopy(self.op_list)
@@ -757,7 +757,7 @@ class Operator:
         if isinstance(other, (int, float, complex)):
             if not np.isclose(other, 0.0):
                 raise ValueError("Constant shift is not implemented for Operator.")
-            return self
+            return Operator(copy.deepcopy(self.op_list))
         if isinstance(other, Operator):
             return self + (-other)
         return NotImplemented
@@ -847,10 +847,9 @@ class Operator:
 
         :param samples:
             A batch of samples :math:`s`. A missing ``psi`` of
-            `~quantax.sampler.Samples` is filled in place, usually by the forward pass
-            of the connected configurations, and evaluated directly for a diagonal
-            operator only if it's required by ``prob``. The reweighting factor ``r``
-            is then updated by `~quantax.sampler.Samples.update_r`.
+            `~quantax.sampler.Samples` is filled in place, for a diagonal operator only
+            if ``prob`` is given. The reweighting factor ``r`` is then updated by
+            `~quantax.sampler.Samples.update_r`.
 
         :return:
             A 1D jax array :math:`O_\mathrm{loc}(s)`

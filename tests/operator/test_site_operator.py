@@ -3,6 +3,7 @@ import jax.numpy as jnp
 import pytest
 from quantax.sites import Chain, Square, Pyrochlore, Sites
 from quantax.operator import (
+    Operator,
     sigma_x,
     sigma_y,
     sigma_z,
@@ -228,12 +229,19 @@ def test_apbc_wrap_signs_of_all_operators():
     assert np.array_equal(dense(number(5)), dense(number(1)))
 
 
-def test_obc_wrap_gives_zero_strength():
-    # On an open chain a coordinate past the edge has no image, so the boundary
-    # sign (0 ** crossings) zeroes the strength; in-range sites are untouched.
-    Chain(4, boundary=0)
-    assert np.isclose(_strength(sigma_z(4)), 0.0)
-    assert not np.isclose(_strength(sigma_z(3)), 0.0)
+def test_obc_wrap_gives_no_terms():
+    # On an open chain a coordinate past the edge has no image, so the operator is
+    # the zero operator without terms instead of a term of zero strength, and so
+    # are its products; in-range sites are untouched.
+    Chain(4, boundary=0, particle_type="spinless_fermion")
+    for op in [create, annihilate, number, sigma_x, sigma_z]:
+        assert op(4).op_list == [] and op(-1).op_list == []
+        assert _index(op(3)) == 3 and _strength(op(3)) != 0
+    # a hopping summed over the chain keeps only the bonds inside it
+    hop = sum((create(x) @ annihilate(x + 1) for x in range(4)), Operator([]))
+    (term,) = hop.op_list
+    assert term.indices == [[0, 1], [1, 2], [2, 3]]
+    assert np.array_equal(dense(create(3) @ annihilate(4)), np.zeros((16, 16)))
 
 
 # --- error messages for invalid indices ---
