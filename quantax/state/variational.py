@@ -127,11 +127,13 @@ class Variational(State):
     ):
         r"""
         :param model:
-            Variational model. Should be an `equinox.Module <https://docs.kidger.site/equinox/api/module/module/#equinox.Module>`__.
+            Variational model. Should be an
+            `equinox.Module <https://docs.kidger.site/equinox/api/module/module/#equinox.Module>`__.
 
         :param param_file:
-            File for loading parameters which is saved by `~quantax.state.Variational.save`
-            or `equinox.tree_serialise_leaves <https://docs.kidger.site/equinox/api/serialisation/#equinox.tree_serialise_leaves>`__,
+            File for loading parameters which is saved by
+            `~quantax.state.Variational.save` or
+            `equinox.tree_serialise_leaves <https://docs.kidger.site/equinox/api/serialisation/#equinox.tree_serialise_leaves>`__,
             default to not loading parameters.
 
         :param symm: Symmetry of the network, default to `~quantax.symmetry.Identity`.
@@ -169,9 +171,9 @@ class Variational(State):
                 it defaults to the forward chunk size.
 
         :param use_ref:
-            Whether `ref_forward` will be used when the model is a `~quantax.nn.RefModel`.
-            When the model is not a `~quantax.nn.RefModel`, this argument has no effect.
-            Default to ``True``.
+            Whether `ref_forward` will be used when the model is a
+            `~quantax.nn.RefModel`. When the model is not a `~quantax.nn.RefModel`, this
+            argument has no effect. Default to ``True``.
         """
         super().__init__(symm)
         if param_file is not None:
@@ -713,20 +715,15 @@ class Variational(State):
 
     def to_netket_model(self) -> eqx.Module:
         r"""
-        Convert the state to an `equinox.Module <https://docs.kidger.site/equinox/api/module/module/#equinox.Module>`__
-        compatible with
-        `NetKet <https://www.netket.org/>`_. NetKet natively accepts ``equinox``
-        modules as the variational ansatz of an ``nk.vqs.MCState``, so the returned
-        module can be passed directly to NetKet to measure observables.
+        Convert the state to an
+        `equinox.Module <https://docs.kidger.site/equinox/api/module/module/#equinox.Module>`__
+        compatible with `NetKet <https://www.netket.org/>`_, which can be passed to
+        ``nk.vqs.MCState`` to measure observables.
 
         The module takes spin configurations with entries :math:`\pm 1` (NetKet's
-        convention for `netket.hilbert.Spin <https://netket.readthedocs.io/en/latest/api/_generated/hilbert/netket.hilbert.Spin.html>`__)
-        and returns :math:`\log\psi`.
-        Whatever the underlying quantax model outputs (``jax.Array`` or
-        `~quantax.utils.LogArray`), it is converted to :math:`\log\psi`. The output is
-        always complex so that sign-structured or complex wavefunctions are represented
-        correctly (see the *wavefunction overflow* section of the ``sharp_bits``
-        tutorial).
+        convention for
+        `netket.hilbert.Spin <https://netket.readthedocs.io/en/latest/api/_generated/hilbert/netket.hilbert.Spin.html>`__)
+        and returns the complex :math:`\log\psi`.
 
         .. warning::
 

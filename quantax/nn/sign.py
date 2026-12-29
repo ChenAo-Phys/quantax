@@ -59,11 +59,8 @@ def _sublattice_sign(reference: jax.Array, s: jax.Array) -> jax.Array:
     r"""
     Sign rule :math:`(-1)^{n_\downarrow}` where :math:`n_\downarrow` counts the down
     spins on the sublattice marked by ``+1`` in ``reference`` (a ``±1`` pattern).
-
-    The exponent ``phase = (pi/2) * (N_A - S_A) = pi * n_down`` is always an integer
-    multiple of :math:`\pi`, so ``cos(phase)`` is exactly ``±1`` for any spin
-    configuration and any sublattice size (no nodes).
     """
+    # phase = pi/2 * (N_A - S_A) = pi * n_down, so cos(phase) has no nodes
     sublattice_A = (reference.astype(jnp.float32) + 1) / 2  # 1 on A, 0 on B
     kernel = -jnp.pi / 2 * sublattice_A
     bias = jnp.pi / 2 * jnp.sum(sublattice_A)

@@ -72,13 +72,13 @@ def permute_sign(
     Get the sign change due to fermion hopping.
 
     :param idx:
-        The sorted indices of the occupied fermions.
+        The indices of the occupied fermions.
 
     :param idx_annihilate:
-        The indices of the annihilated fermions.
+        The indices of the annihilated fermions in ascending order.
 
     :param idx_create:
-        The indices of the created fermions.
+        The indices of the created fermions in ascending order.
     """
     # For each hop, count the occupied fermions strictly between its endpoints,
     # excluding the other hopping fermions (which are themselves moving).

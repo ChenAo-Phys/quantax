@@ -28,11 +28,7 @@ from ..utils import array_set, LogArray
 
 
 def _standardize_sublattice(sublattice: Sequence[int] | None) -> tuple[int, ...] | None:
-    """
-    The sublattice sizes along each axis as a tuple, e.g. (2, 2) for a 2x2 sublattice.
-    A size should divide the extent of the lattice along its axis, and be the full
-    extent along an axis with an open boundary, which has no translations.
-    """
+    """The validated sublattice sizes along each axis as a tuple."""
     if sublattice is None:
         return None
     lattice = get_lattice()
@@ -59,13 +55,10 @@ def _standardize_sublattice(sublattice: Sequence[int] | None) -> tuple[int, ...]
 def _init_std(n: int) -> float:
     r"""
     The standard deviation :math:`\sqrt{e / n}` of the random default entries, which
-    makes the determinant or Pfaffian of ``n`` particles of order 1. For independent
-    entries of variance :math:`\sigma^2`, Stirling's formula gives
-    :math:`E[\det^2] = n!\, \sigma^{2n} \approx \sqrt{2 \pi n}\, (n \sigma^2 / e)^n`
-    for an ``n x n`` matrix, and
-    :math:`E[\mathrm{pf}^2] = (n-1)!!\, \sigma^n \approx \sqrt{2}\, (n \sigma^2 / e)^{n/2}`
-    for an antisymmetric one.
+    makes the determinant or Pfaffian of ``n`` particles of order 1.
     """
+    # Stirling's formula for independent entries of standard deviation sigma, with
+    # E[det^2] = n! sigma^(2n) and E[pf^2] = (n-1)!! sigma^n
     return math.sqrt(math.e / max(n, 1))
 
 
@@ -102,10 +95,9 @@ def _to_comp_mat(x: jax.Array, out_dtype: DTypeLike) -> jax.Array:
 def _occupied_positions(idx: jax.Array, values: jax.Array) -> jax.Array:
     """
     The position of each value in ``idx``, or the out-of-range fill ``idx.size``
-    for values not in ``idx``. ``idx`` is not necessarily sorted after in-place
-    low-rank updates, so positions are matched value by value to keep them
-    aligned with the update entries.
+    for values not in ``idx``.
     """
+    # matched value by value, as idx is not sorted after in-place low-rank updates
     eq = values[:, None] == idx[None, :]
     found = jnp.any(eq, axis=1)
     return jnp.where(found, jnp.argmax(eq, axis=1), idx.size)
@@ -126,10 +118,8 @@ def _spin_changed_inds(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """
     The sites of the annihilated and of the created spin-up fermions, followed by
-    those of the spin-down fermions, for the models that update the two spin sectors
-    separately. The update modes are ``("nflips",)`` for spin systems and
-    ``("nflips_up", "nflips_dn")`` for spinful fermions. They are upper bounds of the
-    numbers of flips, and the unused hop slots hold the out-of-range fill ``Nsites``.
+    those of the spin-down fermions. Unused hop slots hold the out-of-range fill
+    ``Nsites``.
     """
     sites = get_sites()
     if sites.particle_type == PARTICLE_TYPE.spinful_fermion:
@@ -159,12 +149,10 @@ def _spin_changed_inds(
 def _get_num_seeds(
     sublattice: tuple[int, ...] | None, *Nparticles: int
 ) -> tuple[int, ...]:
-    r"""
+    """
     The number of seed orbitals of each determinant in a product of determinants of
-    ``Nparticles`` fermions. With a sublattice, the ``Ncells`` translations by a
-    multiple of the sublattice sizes generate ``Ncells`` orbitals from each seed. They
-    permute the orbitals, so the product is an eigenstate of them with the eigenvalue
-    :math:`\pm 1` given by the sign of the permutation. The eigenvalue -1 is rejected.
+    ``Nparticles`` fermions. Raises an error if the product is not invariant under the
+    translations by the sublattice sizes.
     """
     if sublattice is None:
         return Nparticles
@@ -229,7 +217,7 @@ def _translate_orbitals(
     """
     The orbital matrix of shape (M, Ncells * nseeds) whose columns are all translations
     of the seed orbitals ``w`` of shape (M, nseeds) by a multiple of the sublattice
-    sizes. Without a sublattice the seeds are the orbitals.
+    sizes.
     """
     if sublattice is None:
         return w
@@ -406,11 +394,9 @@ class GeneralDet(RefModel):
 
 
 class _SpinDet(RefModel):
-    r"""
+    """
     The product of a determinant of the spin-up fermions and one of the spin-down
-    fermions, :math:`\psi(n) = \mathrm{det}(n_\uparrow \star U_\uparrow)
-    \mathrm{det}(n_\downarrow \star U_\downarrow)`. The subclasses hold the
-    parameters and give the orbitals of the two spins as ``_spin_orbitals``.
+    fermions, whose orbitals are given by the subclasses as ``_spin_orbitals``.
     """
 
     @property
@@ -450,8 +436,7 @@ class _SpinDet(RefModel):
         """
         The required update modes for accelerated ref_forward pass.
         ``("nflips",)`` for spin systems, and ``("nflips_up", "nflips_dn")`` for
-        spinful fermions, where the numbers of flipped spin-up and spin-down modes
-        are needed separately to update the two determinants.
+        spinful fermions.
         """
         if get_sites().particle_type == PARTICLE_TYPE.spinful_fermion:
             return ("nflips_up", "nflips_dn")
@@ -487,11 +472,8 @@ class _SpinDet(RefModel):
     ) -> LogArray | tuple[LogArray, MF_Internal]:
         """
         Accelerated forward pass through local updates and internal quantities.
+        The update modes are upper bounds of the numbers of flips.
         See `~quantax.nn.RefModel` for details.
-
-        The hoppings of each spin are row updates of its determinant, as in
-        `~quantax.model.GeneralDet`. The update modes are treated as upper bounds of
-        the number of flips, and unused hop slots are no-ops.
         """
         if not isinstance(internal.idx, tuple):
             raise ValueError
@@ -724,17 +706,16 @@ def _get_pair_indices(
 ) -> NDArray[np.int32]:
     """
     The index of the parameter of each pair of modes, of shape (M, M) for
-    ``M = nspins * Nsites`` modes ordered as ``nspins`` copies of the sites. Without
-    a sublattice every pair has its own parameter. With a sublattice, the pairs
-    related by a translation by a multiple of the sublattice sizes along each axis
-    share one: a site is labelled by its position in its sublattice cell, including
-    the site in the unit cell and the spin, and a pair by the labels of its two sites
-    and the displacement between their sublattice cells.
+    ``M = nspins * Nsites`` modes ordered as ``nspins`` copies of the sites. The pairs
+    related by a translation by a multiple of the sublattice sizes share one parameter.
     """
     M = nspins * get_sites().Nsites
     if sublattice is None:
         return np.arange(M * M, dtype=np.int32).reshape(M, M)
 
+    # A site is labelled by its position in its sublattice cell, the site in the unit
+    # cell, and the spin. A pair is labelled by its two sites and the displacement
+    # between their sublattice cells.
     lattice = get_lattice()
     sub = np.asarray(sublattice)
     cell, position = np.divmod(lattice.xyz_from_index[:, 1:], sub)
@@ -758,11 +739,11 @@ def _get_boundary_sign(
     """
     Boundary signs ``B[i, j] = prod_a b_a ** (x_i^a < x_j^a)`` of all pairs of
     fermionic modes, with the boundary condition ``b_a`` and the cell coordinates
-    ``x^a`` of the axis ``a``. A translation maps the pairing c_i^† c_j^† to the one
-    of the translated sites times the boundary signs of both operators, so a pairing
-    matrix shared over a sublattice is ``B[i, j]`` times a function of the
-    displacement. None if all signs are 1, or without a sublattice.
+    ``x^a`` of the axis ``a``. None if all signs are 1, or without a sublattice.
     """
+    # A translation maps the pairing c_i^† c_j^† to the one of the translated sites
+    # times the boundary signs of both operators, so a pairing matrix shared over a
+    # sublattice is B[i, j] times a function of the displacement.
     sites = get_sites()
     if sublattice is None or not isinstance(sites, Lattice):
         return None
@@ -784,10 +765,10 @@ def _apply_sign(F: jax.Array, sign: NDArray[np.int8] | None) -> jax.Array:
 
 def _fold_pairing(F: jax.Array, index: NDArray) -> jax.Array:
     """
-    The parameters of a full pairing matrix shared over a sublattice: the entry of
-    the last pair of each parameter. A scatter sets the same values on CPU, but the
-    order of repeated indices is undefined on GPU.
+    The parameters of a full pairing matrix shared over a sublattice, taken from the
+    last pair of each parameter.
     """
+    # not a scatter, whose order of repeated indices is undefined on GPU
     index = index.ravel()
     _, last = np.unique(index[::-1], return_index=True)
     return F.reshape(-1)[index.size - 1 - last]
@@ -1102,8 +1083,7 @@ class BCS(RefModel):
         """
         The required update modes for accelerated ref_forward pass.
         ``("nflips",)`` for spin systems, and ``("nflips_up", "nflips_dn")`` for
-        spinful fermions, where the numbers of flipped spin-up and spin-down modes
-        are needed separately to determine the row and column updates.
+        spinful fermions.
         """
         if get_sites().particle_type == PARTICLE_TYPE.spinful_fermion:
             return ("nflips_up", "nflips_dn")
@@ -1139,12 +1119,8 @@ class BCS(RefModel):
     ) -> LogArray | tuple[LogArray, MF_Internal]:
         """
         Accelerated forward pass through local updates and internal quantities.
+        The update modes are upper bounds of the numbers of flips.
         See `~quantax.nn.RefModel` for details.
-
-        The determinant :math:`\\mathrm{det}(n_\\uparrow \\star F \\star n_\\downarrow)`
-        gets row updates from spin-up hoppings and column updates from spin-down
-        hoppings. The update modes are treated as upper bounds of the number of
-        flips, and unused hop slots are no-ops.
         """
         if not isinstance(internal.idx, tuple):
             raise ValueError
@@ -1161,6 +1137,7 @@ class BCS(RefModel):
         sign = sign_up * sign_dn * _ordering_sign_ratio(s, s_old)
         F = self.F_full
 
+        # spin-up hops update the rows and spin-down hops the columns
         row_update_idx = _occupied_positions(idx_up, idx_ann_up)
         col_update_idx = _occupied_positions(idx_dn, idx_ann_dn)
 

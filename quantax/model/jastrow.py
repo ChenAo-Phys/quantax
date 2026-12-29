@@ -23,13 +23,8 @@ from .fermion_mf import (
 
 def _get_jastrow_index(sublattice: tuple[int, ...] | None) -> NDArray[np.int32]:
     """
-    Map every entry of the ``Nmodes x Nmodes`` coupling matrix to a parameter index.
-    Entries related by a translation by a multiple of the sublattice sizes share the
-    same index, so that the reconstructed matrix is invariant under these
-    translations. Without a sublattice every entry is an independent parameter.
-
-    For spinful fermions the spin-up and spin-down modes are given distinct channels, so
-    intra-spin and inter-spin couplings are parametrized separately.
+    The parameter index of every entry of the ``Nmodes x Nmodes`` coupling matrix.
+    Entries related by a translation by a multiple of the sublattice sizes share one.
     """
     spinful = get_sites().particle_type == PARTICLE_TYPE.spinful_fermion
     return _get_pair_indices(sublattice, 2 if spinful else 1)
@@ -95,10 +90,8 @@ class Jastrow(eqx.Module):
         return (W + W.T) / 2
 
     def __call__(self, s: jax.Array) -> LogArray:
-        r"""
-        Evaluate the Jastrow factor on a given configuration. Spin systems use the
-        :math:`\pm 1` configuration directly, while fermion systems use the :math:`0/1`
-        occupations.
+        """
+        Evaluate the Jastrow factor on a given configuration.
         """
         if get_sites().is_fermion:
             x = jnp.where(s > 0, 1, 0).astype(self.dtype)
@@ -112,9 +105,8 @@ def _sublattice_symm(
     sublattice: tuple[int, ...], subsector: int | Sequence[int]
 ) -> Translation:
     """
-    The translations of the whole lattice, of which the ones within one sublattice
-    cell are summed. The subsector ``q`` of an axis with the sublattice size ``s`` and
-    the length ``L`` is the sector ``q L / s`` of the translations of the lattice.
+    The translations of the whole lattice in the sector ``q L / s`` along each axis,
+    with the subsector ``q``, the sublattice size ``s``, and the length ``L``.
     """
     lattice = get_lattice()
     if np.any(lattice.boundary == 0):
@@ -136,9 +128,10 @@ def _sublattice_symm(
 def _check_paired_spins(sublattice: tuple[int, ...]) -> None:
     """
     Reject the paired states of spins which change the sign under a translation by the
-    sublattice size. The pairing is invariant, but the translation along an axis with n
-    sublattice cells permutes the N partons in N/n cycles of the length n.
+    sublattice size.
     """
+    # The pairing is invariant, but the translation along an axis with n sublattice
+    # cells permutes the N partons in N/n cycles of the length n.
     lattice = get_lattice()
     N = lattice.Nsites
     for axis, (L, size) in enumerate(zip(lattice.shape[1:], sublattice)):
@@ -350,9 +343,7 @@ class GeneralJastrowMF(RefModel):
     ) -> PsiArray | tuple[PsiArray, MF_Internal]:
         """
         Accelerated forward pass through local updates and internal quantities.
-        The mean-field states are updated through their own ``ref_forward`` while the
-        network factor is recomputed from scratch. See `~quantax.nn.RefModel` for
-        details.
+        See `~quantax.nn.RefModel` for details.
         """
         x_net = self.net(s)
         s_symm = self.get_sublattice_spins(s)
