@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantax"
-version = "0.4.1"
+version = "0.4.2"
 description = "Flexible neural quantum states based on JAX"
 authors = [
     { name = "Ao Chen", email = "chenao.phys@gmail.com" },
@@ -16,7 +16,7 @@ dependencies = [
     "scipy>=1.14.0",
     "jax>=0.8.0",
     "equinox>=0.11.4",
-    "lrux>=0.2.0",
+    "lrux>=0.2.1",
     "fermix>=0.1.0",
 ]
 
@@ -28,7 +28,7 @@ full = [
     "quspin>=1.0.0",
     "jax>=0.8.0",
     "equinox>=0.11.4",
-    "lrux>=0.2.0",
+    "lrux>=0.2.1",
     "fermix>=0.1.0",
 ]
 docs = [
