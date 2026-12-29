@@ -310,6 +310,18 @@ def test_logarray_phase_gradient():
     np.testing.assert_allclose(grad_cplx, (-0.7 / denom, 1.5 / denom), rtol=1e-3)
     np.testing.assert_array_equal(grad_real, [0.0, 0.0])
 
+    # also at amplitudes whose powers over- or underflow in complex64
+    phase = lambda t, scale: phase_angle(scale * jnp.cos(t), scale * jnp.sin(t))
+    scales = jnp.asarray([1e-30, 1e-13, 1e13, 1e30], jnp.float32)
+    grad = jax.jit(jax.vmap(jax.grad(phase), in_axes=(None, 0)))(0.3, scales)
+    np.testing.assert_allclose(grad, 1.0, rtol=1e-3)
+
+
+def test_logarray_iteration_ends():
+    psi = LogArray.from_value(jnp.asarray([1.0, -2.0, 3.0]))
+    values = [float(p.value()) for p, _ in zip(psi, range(5))]
+    np.testing.assert_allclose(values, [1.0, -2.0, 3.0], rtol=1e-6)
+
 
 def test_logarray_sum_preserves_complex_phase_gradient():
     # The log-space sum (used by symmetrization) must propagate the phase gradient.
