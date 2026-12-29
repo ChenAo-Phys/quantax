@@ -291,14 +291,14 @@ def test_variational_sweep_under_x64(x64):
 
 def test_chunked_direct_sweep_samples_target_distribution():
     # A non-RefModel takes the direct path. With forward_chunk < ns/dev the sweep is
-    # routed through chunk_map(_partial_sweep): the walkers per device are padded to
-    # a multiple of the chunk and swept chunk by chunk. The padded walkers are
-    # truncated away, the outputs stay aligned, and sweeping chunk by chunk must not
-    # bias the stationary distribution. Every chunk draws its own random numbers, so
-    # the chains of different chunks, all started from the same spins, aren't copies
-    # of each other (which the histogram alone barely detects). The sampler is a
-    # MixSampler, which goes through the same path drawing the component per proposal
-    # inside every chunk.
+    # routed through chunk_map(_partial_sweep): the walkers per device are swept
+    # chunk by chunk, with a shorter last chunk as the chunk doesn't divide them. The
+    # outputs stay aligned, and sweeping chunk by chunk must not bias the stationary
+    # distribution. Every chunk draws its own random numbers, so the chains of
+    # different chunks, all started from the same spins, aren't copies of each other
+    # (which the histogram alone barely detects). The sampler is a MixSampler, which
+    # goes through the same path drawing the component per proposal inside every
+    # chunk.
     Chain(4, boundary=1)
     chunk = 900
     state = _exp_linear_state(max_parallel=chunk)
@@ -319,7 +319,8 @@ def test_chunked_direct_sweep_samples_target_distribution():
     mix._partial_sweep = spy
     configs, p_exact = _exact_probs(state)
     counts, samples = _histogram(mix, configs)
-    assert [len(s) for s in outputs] == [chunk * NDEV] * (ns_dev // chunk + 1)
+    sizes = [chunk * NDEV] * (ns_dev // chunk) + [ns_dev % chunk * NDEV]
+    assert [len(s) for s in outputs] == sizes
     assert not np.array_equal(outputs[0], outputs[1])
     spins = np.asarray(samples.spins)
     assert spins.shape == (mix.nsamples, get_sites().Nmodes)
@@ -367,12 +368,12 @@ def test_host_sweep_of_ref_state_carries_internal():
     # internal values must follow the accepted proposals, so that psi stays that of
     # the spins, and the chains are chunked by ref_chunk, not forward_chunk.
     Chain(3, boundary=1)
-    state = _ProductRefState([0.5, 2.0, 3.0], ref_chunk=8)
+    state = _ProductRefState([0.5, 2.0, 3.0], ref_chunk=6)
     sampler = LocalFlip(state, NS, thermal_steps=0)
     assert sampler.use_ref and NS // NDEV == 16
     samples = sampler.sweep(10)
-    # 2 chunks per device, of 10 rounds each
-    assert state.batches == [8 * NDEV] * 20
+    # 3 chunks per device, the last one shorter, of 10 rounds each
+    assert state.batches == [6 * NDEV] * 20 + [4 * NDEV] * 10
     _prob_aligned(sampler, state, samples)
 
 
@@ -395,7 +396,7 @@ def test_samples_without_psi_are_reweighted_towards_full_forward(gpu_precision):
     distortion = lambda s: jnp.where(s[:, 1] > 0, 2.0, 1.0)
     fast_forward = state.fast_forward
     state.fast_forward = lambda s: fast_forward(s) * distortion(s)
-    # psi is dropped only if the forward chunk exceeds the samples per device
+    # psi is dropped only if the forward chunk doesn't divide the samples per device
     state.forward_chunk = 128
     # the precision is checked when the sampler is constructed
     with jax.default_matmul_precision("tensorfloat32"):
@@ -427,16 +428,16 @@ def test_samples_without_psi_are_reweighted_towards_full_forward(gpu_precision):
 
 
 def test_low_precision_drops_sweep_psi_only_for_smaller_batches(monkeypatch):
-    # In low precision, the sweep psi is dropped only if the chains are evaluated in
-    # a batch smaller than the forward chunk, with 16 samples per device here,
-    # silently as it costs little. Without a chunk, the batch size isn't fixed anyway
-    # (warned by `Variational` instead). In full precision, the sweep psi is always
-    # returned. The choice is made when the sampler is constructed, by
-    # `is_low_precision` of the state dtype, which is replaced here because matmul
-    # precision contexts would recompile every operation. The sweep is replaced by a
-    # stub returning the psi of the spins, which is also called chunk by chunk for
-    # forward_chunk 8. The real sweep of a dropped psi in emulated TF32 is tested
-    # above.
+    # In low precision, the sweep psi is dropped only if some chains are evaluated in
+    # a batch smaller than the forward chunk, i.e. if the chunk doesn't divide the 16
+    # samples per device here, silently as it costs little. Without a chunk, the
+    # batch size isn't fixed anyway (warned by `Variational` instead). In full
+    # precision, the sweep psi is always returned. The choice is made when the
+    # sampler is constructed, by `is_low_precision` of the state dtype, which is
+    # replaced here because matmul precision contexts would recompile every
+    # operation. The sweep is replaced by a stub returning the psi of the spins,
+    # which is also called chunk by chunk for forward_chunk 8 and 6. The real sweep
+    # of a dropped psi in emulated TF32 is tested above.
     Chain(3, boundary=1)
     state = DenseState(jnp.arange(1.0, 9.0))
     assert NS // NDEV == 16
@@ -445,7 +446,9 @@ def test_low_precision_drops_sweep_psi_only_for_smaller_batches(monkeypatch):
         (True, 8, False),
         (True, 16, False),
         (True, 32, True),
+        (True, 6, True),  # shorter last chunk
         (False, 32, False),
+        (False, 6, False),
     ]
     for low, chunk, dropped in cases:
         state.forward_chunk = chunk
@@ -829,9 +832,8 @@ def test_mixsampler_chunked_ref_sweep_samples_target_distribution():
     # sites) must reproduce the exact |psi|^n over all configurations. With `use_ref`
     # the sweep is chunked by `ref_chunk`, and the sampler returns no psi, which
     # `Operator.Oloc` (here of a single hopping term, cheap to compile) fills in by
-    # `init_internal` chunk by chunk, including a zero-padded chunk. Regression: r
-    # must be normalized over all samples, not per chunk, which biased the mean by
-    # the zero-padding ratio for reweight != 2.
+    # `init_internal` chunk by chunk, with a shorter last chunk. Regression: r must be
+    # normalized over all samples, not per chunk.
     Chain(4, particle_type="spinful_fermion", Nparticles=(2, 2))
     # A smooth pairing matrix: an on-site pairing with 10% noise is peaked on 6 of
     # the 36 configurations and its Metropolis chain relaxes only in ~2000 steps,

@@ -113,16 +113,17 @@ class Metropolis(Sampler):
 
         # The psi of the sweep isn't returned for states with local updates, whose psi
         # is recomputed together with the internal values when needed. Otherwise, it's
-        # only dropped in low precision when the chains are evaluated in a batch
-        # smaller than the forward chunk of the state, see `sweep`. The dropped psi is
-        # recomputed later, usually in the forward pass of `Operator.Oloc` without
-        # much extra cost, and it's still kept in ``self._psi``.
+        # only dropped in low precision when some chains are evaluated in a batch
+        # smaller than the forward chunk of the state, i.e. when the chunk doesn't
+        # divide the chains per device, see `sweep`. The dropped psi is recomputed
+        # later, usually in the forward pass of `Operator.Oloc` without much extra
+        # cost, and it's still kept in ``self._psi``.
         if state.use_ref:
             self._return_psi = False
         else:
             chunk_size = getattr(state, "forward_chunk", None)
             ns = self.nsamples // jax.device_count()
-            is_chunk_diff = chunk_size is not None and chunk_size > ns
+            is_chunk_diff = chunk_size is not None and ns % chunk_size != 0
             self._return_psi = not (is_chunk_diff and is_low_precision(state.dtype))
 
         self.reset(initial_spins=initial_spins)
@@ -197,7 +198,7 @@ class Metropolis(Sampler):
             :math:`|\psi|^n` as a `~quantax.utils.LogArray`. They also carry ``psi``
             and ``r`` if the wave function of the sweep matches the forward pass of the
             state, i.e. unless the state uses local updates, or low precision is used
-            with a forward chunk larger than the number of samples per device.
+            with a forward chunk that doesn't divide the number of samples per device.
             Otherwise they are filled in later, e.g. by
             `~quantax.operator.Operator.Oloc`. ``psi`` is never returned for
             ``nsweeps <= 0``, as the state may have changed since the last sweep.
@@ -209,17 +210,10 @@ class Metropolis(Sampler):
 
         attr = "ref_chunk" if self.use_ref else "forward_chunk"
         chunk_size = getattr(self._state, attr, None)
-        ns = self.nsamples // jax.device_count()
-
-        if chunk_size is not None and chunk_size < ns:
-            # Sweep the Markov chains chunk by chunk, so that at most ``chunk_size``
-            # chains per device are alive in the sweep loop at a time.
-            fn_sweep = chunk_map(
-                self._partial_sweep, in_axes=(None, 0), chunk_size=chunk_size
-            )
-            tree = fn_sweep(nsweeps, self._spins)
-        else:
-            tree = self._partial_sweep(nsweeps, self._spins)
+        fn_sweep = chunk_map(
+            self._partial_sweep, in_axes=(None, 0), chunk_size=chunk_size
+        )
+        tree = fn_sweep(nsweeps, self._spins)
 
         self._spins = tree.spins
         self._psi = tree.psi

@@ -1,3 +1,5 @@
+import itertools
+import re
 import warnings
 from typing import Callable
 import numpy as np
@@ -489,10 +491,10 @@ def test_ref_paths_match_call(x64):
     s_new = s_old.copy()
     s_new[:, [0, 2]] *= -1
     # Connected configurations as in the local energy: flip site j of every sample,
-    # with idx_segment pointing each one to its sample.
+    # with idx_segment pointing each one to its sample on the same device.
     flips = [np.where(np.arange(4) == j, -1, 1).astype(np.int8) for j in (1, 3)]
-    s_conn = np.concatenate([s_old * flip for flip in flips])
-    idx_segment = np.tile(np.arange(n), 2)
+    s_conn = np.stack([s_old * flip for flip in flips], axis=1).reshape(2 * n, -1)
+    idx_segment = np.repeat(np.arange(n), 2)
     psi_direct = np.asarray(vs(np.concatenate([s_old, s_new, s_conn])))
 
     psi_old, internal = vs.init_internal(_shard(s_old))
@@ -509,6 +511,66 @@ def test_ref_paths_match_call(x64):
         _shard(s_conn), _shard(s_old), {"nflips": 1}, _shard(idx_segment), internal
     )
     np.testing.assert_allclose(np.asarray(psi_conn), psi_direct[2 * n :])
+
+
+class _RecordingRef(_ExpLinearRef):
+    """An `_ExpLinearRef` recording how many configurations a device evaluates at once."""
+
+    sizes: list = eqx.field(static=True, default_factory=list)
+
+    def _record(self, s):
+        def record(s):
+            self.sizes.append(len(s))
+            return s
+
+        return jax.pure_callback(record, s, s, vmap_method="expand_dims")
+
+    def __call__(self, s):
+        return super().__call__(self._record(s))
+
+    def init_internal(self, s):
+        return super().init_internal(self._record(s))
+
+    def ref_forward(self, s, *args, **kwargs):
+        return super().ref_forward(self._record(s), *args, **kwargs)
+
+
+def test_max_parallel_sets_the_chunk_of_every_pass():
+    # The 8 samples of a device are evaluated in the chunks of `max_parallel`: the
+    # forward chunk of 6 in `fast_forward`, and padded to full chunks in `__call__` and
+    # `segment_ref_forward`, so that they don't re-jit for another number of samples,
+    # the backward chunk of 4 in `jacobian`, and the ref chunk of 3 in `init_internal`
+    # and `ref_forward`.
+    model = _RecordingRef(_ref_model().w)
+    vs = Variational(model, max_parallel=(6, 4, 3))
+    s = _shard(_spins(8 * NDEV))
+    idx = _shard(np.arange(8 * NDEV))
+    mode = {"nflips": 4}
+
+    def sizes(fn, *args):
+        model.sizes.clear()
+        out = jax.block_until_ready(fn(*args))
+        return set(model.sizes), out
+
+    assert sizes(vs.fast_forward, s)[0] == {6, 2}
+    assert sizes(vs, s)[0] == sizes(vs, s[: 2 * NDEV])[0] == {6}
+    assert sizes(vs.jacobian, s)[0] == {4}
+    init_sizes, (_, internal) = sizes(vs.init_internal, s)
+    assert init_sizes == {3, 2}
+    assert sizes(vs.ref_forward, s, s, mode, internal)[0] == {3, 2}
+    assert sizes(vs.segment_ref_forward, s, s, mode, idx, internal)[0] == {6}
+
+
+@pytest.mark.skipif(NDEV == 1, reason="no communication on a single device")
+def test_segment_ref_forward_keeps_internal_on_its_device():
+    # s_old and internal, e.g. an inverse matrix per sample, are only read on the device
+    # holding them instead of being gathered on every device.
+    vs = Variational(_ref_model())
+    s, idx = _shard(_spins(2 * NDEV)), _shard(np.arange(2 * NDEV))
+    _, internal = vs.init_internal(s)
+    args = vs.model, s, s, {"nflips": 0}, idx, internal
+    hlo = vs._batch_segment_ref_forward.lower(*args).compile().as_text()
+    assert not re.search(r"\s(all-\w+|collective-\w+)\(", hlo)
 
 
 def test_ref_misuse_raises(x64):

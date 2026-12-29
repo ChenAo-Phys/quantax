@@ -20,17 +20,10 @@ def make_mesh() -> Mesh:
 
     :return:
         A ``("process", "device")`` :class:`jax.sharding.Mesh` whose two axes
-        have sizes `jax.process_count` and :func:`jax.local_device_count`,
-        with both axes set to the automatic ``AxisType.Auto``.
-
-    .. note::
-        The mesh is built directly from :func:`jax.devices` reshaped to
-        ``(process_count, local_device_count)`` rather than via
-        :func:`jax.make_mesh`. ``jax.make_mesh`` rejects multi-slice topologies
-        (raising on multi-host GPU since JAX 0.10), but ``jax.devices`` is
-        already process-major, so the reshape reproduces the same
-        ``("process", "device")`` layout while supporting multi-node runs.
+        have sizes `jax.process_count` and :func:`jax.local_device_count`.
     """
+    # `jax.make_mesh` rejects multi-slice topologies, e.g. several GPU nodes since JAX
+    # 0.10. `jax.devices` is ordered by process, so the reshape gives the same layout.
     devices = np.array(jax.devices()).reshape(
         jax.process_count(), jax.local_device_count()
     )
@@ -39,12 +32,22 @@ def make_mesh() -> Mesh:
     )
 
 
-def get_distributed_P(axis: int = 0) -> jax.P:
+def get_distributed_P(axis: int = 0, mesh: Mesh | None = None) -> jax.P:
     """
-    The `jax.sharding.PartitionSpec` (``jax.P``) that distributes an
-    array along the given axis over both mesh axes.
+    The `jax.sharding.PartitionSpec` (``jax.P``) that distributes an array along the
+    given axis over the axes of the mesh, default to `make_mesh`. The mesh axes of size
+    1 are left out, e.g. ``P("device")`` in a single process.
     """
-    return jax.P(*((None,) * axis), ("process", "device"))
+    if axis < 0:
+        raise ValueError(f"`axis` should be non-negative, got {axis}.")
+    if mesh is None:
+        mesh = make_mesh()
+    # JAX spells the sharding of the outputs of jitted functions in the same way, without
+    # the axes of size 1, so that they compare equal to the one built from this spec.
+    names = tuple(name for name, size in mesh.shape.items() if size > 1)
+    if not names:
+        return jax.P()  # a single device
+    return jax.P(*((None,) * axis), names)
 
 
 def get_distributed_sharding() -> NamedSharding:
@@ -57,7 +60,7 @@ def get_distributed_sharding() -> NamedSharding:
         :func:`get_distributed_P`.
     """
     mesh = make_mesh()
-    return NamedSharding(mesh, get_distributed_P())
+    return NamedSharding(mesh, get_distributed_P(mesh=mesh))
 
 
 def get_replicated_sharding() -> NamedSharding:

@@ -10,7 +10,7 @@ from enum import Enum
 import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import Mesh
 import jax.flatten_util as jfu
 import equinox as eqx
 
@@ -22,7 +22,6 @@ from ..utils import (
     chunk_map,
     jit_chunk_vmap,
     make_mesh,
-    get_distributed_P,
     to_distributed_array,
     to_replicated_array,
     filter_tree_map,
@@ -143,17 +142,8 @@ class Variational(State):
 
             .. note::
 
-                The chunk is used differently by the three forward paths: the
-                direct forward pass ``state(s)`` pads a short batch up to the
-                chunk, the Metropolis samplers evaluate
-                ``min(nsamples // ndevices, chunk)`` configurations at a time, with
-                the ref chunk for states with local updates, and the local energy
-                rounds the connected configurations up to a multiple of the chunk.
-                When low precision like TF32 is used, psi evaluation might differ a lot
-                for different batches, which might violate strict variationality. The
-                batch size is not fixed without a chunk, which is warned in low
-                precision.
-                See the chunk size section in :doc:`sharp bits <../tutorials/sharp_bits>`.
+                In low precision like TF32, the wave function may depend on the batch
+                size, which might violate strict variationality.
 
             The allowed input formats are:
 
@@ -304,10 +294,11 @@ class Variational(State):
                     " the model."
                 )
 
+    # `mesh` of the two functions below is only given by the precompile skill, see
+    # .agents/skills/precompile/scripts/precompile.py
     def _init_forward(self, mesh: Mesh | None = None) -> None:
         if mesh is None:
             mesh = make_mesh()
-        dist_sharding = NamedSharding(mesh, get_distributed_P())
 
         def batch_forward(
             model: Callable[[jax.Array], PsiArray], s: jax.Array
@@ -317,46 +308,30 @@ class Variational(State):
             psi = self.symm.symmetrize(psi, s)
             return psi.astype(get_default_dtype())
 
+        vmap_forward = eqx.filter_vmap(batch_forward, in_axes=(None, 0))
+
         # shmap: GSPMD can't partition opaque custom-calls (Pallas kernels), so it
         # all-gathers their operands and reruns the full global batch on every
         # device. shard_map states the partition explicitly instead.
-        self._batch_forward = eqx.filter_jit(
-            shmap(
-                eqx.filter_vmap(batch_forward, in_axes=(None, 0)),
-                in_axes=(None, 0),
-                out_axes=0,
-                mesh=mesh,
-            )
+        self._batch_forward = shmap(
+            vmap_forward, in_axes=(None, 0), out_axes=0, mesh=mesh
         )
-        # device_put is layout-wise a no-op but pins the canonical sharding spec
-        # on the chunk slices, keeping the jitted forward's compilation-cache key
-        # mesh-shape-independent so that ahead-of-time compiled templates (see the
-        # precompile skill in .agents/skills) match it.
-        sharded_forward = lambda model, s: self._batch_forward(
-            model, jax.device_put(s, dist_sharding)
-        )
-
         # `__call__` path, which pads a batch shorter than the chunk unlike sampling.
-        # atleast_1chunk keeps the forward batch size a multiple of forward_chunk, so
+        # pad_last_chunk keeps the forward batch size a multiple of forward_chunk, so
         # matmuls are always lowered in the same way to avoid TF32 error and re-jit.
         self._direct_forward = chunk_map(
-            sharded_forward,
+            self._batch_forward,
             in_axes=(None, 0),
             chunk_size=self.forward_chunk,
-            atleast_1chunk=True,
+            pad_last_chunk=True,
             mesh=mesh,
         )
         # Sampling path (`fast_forward`, used by the Metropolis samplers). No
-        # atleast_1chunk on purpose: when device_batch < chunk_size, chunk_map calls f
+        # pad_last_chunk on purpose: when device_batch < chunk_size, chunk_map calls f
         # on the real batch without padding, so a forward_chunk larger than the
         # per-device sample count is free here.
         self._fulljit_forward = jit_chunk_vmap(
-            batch_forward,
-            in_axes=(None, 0),
-            out_axes=0,
-            chunk_size=self.forward_chunk,
-            shard_batch=True,
-            mesh=mesh,
+            batch_forward, in_axes=(None, 0), chunk_size=self.forward_chunk, mesh=mesh
         )
 
         def init_internal(model, s):
@@ -366,15 +341,9 @@ class Variational(State):
             psi = self.symm.symmetrize(psi, s)
             return psi.astype(get_default_dtype()), internal
 
-        init_internal = jit_chunk_vmap(
-            init_internal,
-            in_axes=(None, 0),
-            out_axes=0,
-            chunk_size=self.ref_chunk,
-            shard_batch=True,
-            mesh=mesh,
+        self._init_internal = jit_chunk_vmap(
+            init_internal, in_axes=(None, 0), chunk_size=self.ref_chunk, mesh=mesh
         )
-        self._init_internal = eqx.filter_jit(init_internal)
 
         def ref_forward(model, s, s_old, update_mode, internal, return_update):
             self._check_ref(update_mode)
@@ -394,15 +363,16 @@ class Variational(State):
         self._ref_forward = jit_chunk_vmap(
             ref_forward,
             in_axes=(None, 0, 0, None, 0, None),
-            out_axes=0,
             chunk_size=self.ref_chunk,
-            shard_batch=True,
             mesh=mesh,
         )
 
         def segment_ref_forward(model, s, s_old, update_mode, idx_segment, internal):
             self._check_ref(update_mode)
             s_symm = self.symm.get_symm_spins(s)
+            # s_old and internal are the shards of this device in shmap, so the global
+            # indices are converted to the ones in the shard
+            idx_segment = idx_segment % s_old.shape[0]
             s_old = s_old[idx_segment]
             s_old_symm = self.symm.get_symm_spins(s_old)
             internal = filter_tree_map(lambda x: x[idx_segment], internal)
@@ -413,13 +383,21 @@ class Variational(State):
             psi = self.symm.symmetrize(psi, s)
             return psi.astype(get_default_dtype())
 
-        self._batch_segment_ref_forward = eqx.filter_jit(
-            eqx.filter_vmap(segment_ref_forward, in_axes=(None, 0, None, None, 0, None))
+        in_axes = (None, 0, None, None, 0, None)
+        vmap_segment_ref_forward = eqx.filter_vmap(segment_ref_forward, in_axes=in_axes)
+        # s_old and internal are not vmapped but still sharded, otherwise the internal
+        # of all devices is replicated on every device
+        shard_axes = (None, 0, 0, None, 0, 0)
+        self._batch_segment_ref_forward = shmap(
+            vmap_segment_ref_forward, in_axes=shard_axes, out_axes=0, mesh=mesh
         )
+        # padded like the `__call__` path, so that a direct call with any number of
+        # configurations doesn't re-jit for the same `s_old` and `internal`
         self._segment_ref_forward = chunk_map(
             self._batch_segment_ref_forward,
-            in_axes=(None, 0, None, None, 0, None),
+            in_axes=in_axes,
             chunk_size=self.forward_chunk,
+            pad_last_chunk=True,
             mesh=mesh,
         )
 
@@ -537,8 +515,8 @@ class Variational(State):
         internal: PyTree,
     ) -> PsiArray:
         r"""
-        Compute the forward pass with segments given reference internal state of the model.
-        This method is usually used in the computation of local energy.
+        Compute the forward pass with segments given reference internal state of the
+        model. This method is usually used in the computation of local energy.
 
         :param s:
             Input states s with entries :math:`\pm 1`.
@@ -550,8 +528,9 @@ class Variational(State):
             The update modes required by the model.
 
         :param idx_segment:
-            The indices of the segment to be updated,
-            which is used to slice s_old and internal.
+            The indices of the reference of each input state in the whole batch of
+            ``s_old`` and ``internal``. The reference must be stored on the same device
+            as the input state, which is not checked.
 
         :param internal:
             The internal state of the model, which is initialized by
@@ -613,16 +592,11 @@ class Variational(State):
 
             return grad.astype(get_default_dtype())
 
-        # shard_batch=True: the only chunk_map user that needs shard_map -- it keeps
-        # each device's per-sample conv weight-gradient local, so GSPMD does not
-        # all-gather the batch (which otherwise makes the Jacobian scale with nodes).
+        # shard_map in jit_chunk_vmap keeps each device's per-sample conv weight-gradient
+        # local. With several symmetry images per sample, XLA cannot partition this
+        # grouped conv and all-gathers the batch, so the Jacobian would scale with nodes.
         self._grad_vmap = jit_chunk_vmap(
-            grad_fn,
-            in_axes=(None, 0),
-            out_axes=0,
-            chunk_size=self.backward_chunk,
-            shard_batch=True,
-            mesh=mesh,
+            grad_fn, in_axes=(None, 0), chunk_size=self.backward_chunk, mesh=mesh
         )
 
     def jacobian(self, s: jax.Array) -> jax.Array:

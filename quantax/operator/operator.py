@@ -335,7 +335,8 @@ def _Oloc(
 
             Olocx += _get_Olocx(psi, segment, psi_conn, H_conn)
 
-        # only return the filled or checked psi, so that chunk_map doesn't re-stack
+        # only return the filled or checked psi, so that chunk_map doesn't reassemble
+        # a given one
         return Olocx, (psi if fill_psi or check_psi else None)
 
     get_Olocx_terms = chunk_map(get_Olocx_terms, chunk_size=ref_chunk)
@@ -344,7 +345,7 @@ def _Oloc(
     if fill_psi:
         samples.psi = psi_out
     elif psi is not None and psi_out is not None:
-        # checked after chunk_map, which trims the zero padding of the last chunk
+        # checked after chunk_map, in one warning for all the chunks
         _check_psi(psi, psi_out)
     samples.update_r()
     return Oloc

@@ -561,9 +561,9 @@ def test_oloc_ref_forward_matches_dense():
     np.testing.assert_allclose(np.asarray(Oloc), Oloc_exact, rtol=1e-5, atol=1e-5)
 
 
-def test_oloc_chunked_ref_checks_only_real_samples():
-    # ref_chunk = 12 pads the 16 samples per device with zeros to 24. The psi of the
-    # padding rows must not be compared with init_internal, and the mismatches of all
+def test_oloc_chunked_ref_checks_all_chunks():
+    # ref_chunk = 12 splits the 16 samples per device into chunks of 12 and 4. The
+    # psi of every sample is compared with init_internal, and the mismatches of all
     # chunks are reported in a single warning.
     use_dtype(jnp.complex64)
     Chain(4, boundary=1)
