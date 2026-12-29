@@ -40,6 +40,9 @@ Array
     local_to_global
     local_to_replicated
     to_replicated_numpy
+    to_columns
+    gram
+    matmul
     array_extend
     array_set
 
@@ -52,6 +55,7 @@ Precision
     :toctree:
 
     is_low_precision
+    double_precision
     precision_context
 
 

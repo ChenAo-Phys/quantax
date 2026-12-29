@@ -13,10 +13,13 @@ from .array import (
     local_to_global,
     local_to_replicated,
     to_replicated_numpy,
+    to_columns,
+    gram,
+    matmul,
     array_extend,
     array_set,
 )
-from .precision import is_low_precision, precision_context
+from .precision import is_low_precision, double_precision, precision_context
 from .tree import (
     tree_fully_flatten,
     filter_tree_map,
