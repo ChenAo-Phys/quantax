@@ -4,12 +4,26 @@ from warnings import warn
 import jax
 import jax.numpy as jnp
 
-from ..state import State, Variational, DenseState
+from ..state import State, Variational, DenseState, VS_TYPE
 from ..sampler import Samples
 from ..operator import Operator
 from ..symmetry import Symmetry
 from ..utils import array_extend, to_distributed_array, where, isfinite
 from ..global_defs import get_default_dtype
+
+
+@jax.jit
+def _interleave(z: jax.Array) -> jax.Array:
+    # The real and imaginary parts of each entry of z in adjacent entries of its last
+    # axis. The two parts of a sample are on the same device.
+    return jnp.stack([z.real, z.imag], axis=-1).reshape(*z.shape[:-1], -1)
+
+
+def _to_rows(Ebar: jax.Array, state: Variational) -> jax.Array:
+    # an entry for each row of the Jacobian of the state, see VS_TYPE
+    if state.vs_type == VS_TYPE.real_or_holomorphic:
+        return Ebar
+    return _interleave(Ebar)
 
 
 class EnergyGrad:
@@ -24,19 +38,14 @@ class EnergyGrad:
             The Hamiltonian for the evolution.
 
         :param clip:
-            Clipping the local energies to :math:`\bar E \pm c \sigma` to avoid divergence,
-            default to None, which disables clipping.
-
-            The clipping only enters :math:`\bar\epsilon` (the gradient); the reported
-            `~quantax.optimizer.EnergyGrad.energy` and `~quantax.optimizer.EnergyGrad.VarE`
-            remain the unclipped, unbiased estimators. For complex local energies, the
-            real and imaginary parts are clipped independently with the shared scale
-            :math:`\sigma = \sqrt{\mathrm{VarE}}`, as they enter the stacked SR
-            equations as two equivalent real samples.
+            Clipping the local energies to :math:`\bar E \pm c \sigma` to avoid
+            divergence, default to None, which disables clipping. The real and imaginary
+            parts are clipped independently, with :math:`\sigma = \sqrt{\mathrm{VarE}}`.
+            The reported `~quantax.optimizer.EnergyGrad.energy` and
+            `~quantax.optimizer.EnergyGrad.VarE` are not clipped.
 
             Clipping is a biased operation. It may stabilize ground-state search, but
-            it's not suitable for real-time evolution, where the bias is a systematic
-            error in the dynamics instead of a stabilizer.
+            it's not suitable for real-time evolution.
         """
         self._hamiltonian = hamiltonian
         self._energy = None
@@ -58,18 +67,17 @@ class EnergyGrad:
         r"""Energy variance :math:`\left< (H - E)^2 \right>` of the current step."""
         return self._VarE
 
-    def ebar(self, state: Variational, samples: Samples | jax.Array) -> jax.Array:
+    def get_Ebar(self, state: Variational, samples: Samples | jax.Array) -> jax.Array:
         r"""
         Compute :math:`\bar \epsilon` for given samples. The local energy is
         :math:`E_{loc, s} = \sum_{s'} \frac{\psi_{s'}}{\psi_s} \left< s|H|s' \right>`,
         and :math:`\bar \epsilon` is defined as
         :math:`\bar \epsilon = \frac{1}{\sqrt{N_s}} (E_{loc, s} - \left<E_{loc, s}\right>)`.
+        For non-holomorphic and real-to-complex states it is real, with the real and
+        imaginary parts of each sample in adjacent entries like the rows of the
+        Jacobian, see `~quantax.state.VS_TYPE`.
 
-        Samples with non-finite local energy (e.g. from an overflowed or NaN
-        wave function) are excluded from all estimators and contribute zero to
-        :math:`\bar \epsilon`, so a single corrupted sample can't poison the
-        mean energy or the clipping threshold. A warning is emitted when such
-        samples are detected.
+        Samples with non-finite local energy are excluded with a warning.
         """
         if not isinstance(samples, Samples):
             samples = Samples(to_distributed_array(samples))
@@ -105,13 +113,16 @@ class EnergyGrad:
 
         Eloc -= jnp.mean(Eloc)
         Eloc *= jnp.sqrt(weight / samples.nsamples)
-        return Eloc
+        return _to_rows(Eloc, state)
 
-    def ebar_dense(self, psi: jax.Array, symm: Symmetry, Ns: int) -> jax.Array:
+    def get_Ebar_dense(
+        self, state: Variational, psi: jax.Array, symm: Symmetry, Ns: int
+    ) -> jax.Array:
         r"""
         Compute :math:`\bar \epsilon = (H - E) \psi` for the normalized wave
-        function ``psi`` given in the full Hilbert space of ``symm``, whose first
-        ``Ns`` entries are the physical amplitudes.
+        function ``psi`` of ``state`` given in the full Hilbert space of ``symm``,
+        whose first ``Ns`` entries are the physical amplitudes. The real and imaginary
+        parts are arranged as in `~quantax.optimizer.EnergyGrad.get_Ebar`.
         """
         dense = DenseState(psi[:Ns], symm)
         H_psi = self._hamiltonian @ dense
@@ -119,7 +130,7 @@ class EnergyGrad:
         self._energy = jnp.asarray(energy.real)
         Ebar = H_psi - dense * energy
         Ebar = jnp.asarray(Ebar.psi)
-        return array_extend(Ebar, psi.size)
+        return _to_rows(array_extend(Ebar, psi.size), state)
 
 
 class OverlapGrad:
@@ -146,15 +157,15 @@ class OverlapGrad:
         """The target state to be approximated."""
         return self._target_state
 
-    def ebar(self, state: Variational, samples: Samples | jax.Array) -> jax.Array:
+    def get_Ebar(self, state: Variational, samples: Samples | jax.Array) -> jax.Array:
         r"""
         Compute :math:`\bar \epsilon` from the normalized amplitude ratios
-        :math:`\phi_s / \psi_s` for given samples.
+        :math:`\phi_s / \psi_s` for given samples. For non-holomorphic and
+        real-to-complex states it is real, with the real and imaginary parts of each
+        sample in adjacent entries like the rows of the Jacobian, see
+        `~quantax.state.VS_TYPE`.
 
-        Samples with non-finite amplitude ratio (e.g. from an overflowed or NaN
-        wave function) are excluded from the mean ratio and contribute zero to
-        :math:`\bar \epsilon`, so a single corrupted sample can't poison the
-        whole gradient. A warning is emitted when such samples are detected.
+        Samples with non-finite amplitude ratio are excluded with a warning.
         """
         if not isinstance(samples, Samples):
             samples = Samples(to_distributed_array(samples))
@@ -187,15 +198,21 @@ class OverlapGrad:
             else:
                 ratio = jnp.clip(ratio, -self._clip, self._clip)
         Ebar = -ratio * jnp.sqrt(weight / samples.nsamples)
-        return Ebar
+        return _to_rows(Ebar, state)
 
-    def ebar_dense(
-        self, psi: jax.Array, symm: Symmetry, Ns: int | None = None
+    def get_Ebar_dense(
+        self,
+        state: Variational,
+        psi: jax.Array,
+        symm: Symmetry,
+        Ns: int | None = None,
     ) -> jax.Array:
         r"""
         Compute :math:`\bar \epsilon = \psi - \phi / \left<\psi|\phi\right>` for
-        the normalized wave function ``psi`` given in the full Hilbert space of
-        ``symm``, whose first ``Ns`` entries are the physical amplitudes.
+        the normalized wave function ``psi`` of ``state`` given in the full Hilbert
+        space of ``symm``, whose first ``Ns`` entries are the physical amplitudes. The
+        real and imaginary parts are arranged as in
+        `~quantax.optimizer.OverlapGrad.get_Ebar`.
         """
         if self._target_psi is None:
             self._target_psi = jnp.asarray(self._target_state.todense(symm).psi)
@@ -204,4 +221,4 @@ class OverlapGrad:
 
         target_psi = self._target_psi
         Ebar = psi[:Ns] - target_psi / jnp.vdot(psi[:Ns], target_psi)
-        return array_extend(Ebar, psi.size)
+        return _to_rows(array_extend(Ebar, psi.size), state)

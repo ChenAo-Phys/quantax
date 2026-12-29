@@ -3,4 +3,9 @@
 
 .. currentmodule:: quantax.optimizer
 
-.. autofunction:: sgd_solver
+.. autoclass:: sgd_solver()
+   :show-inheritance:
+   :members:
+   :inherited-members:
+
+   .. automethod:: __init__

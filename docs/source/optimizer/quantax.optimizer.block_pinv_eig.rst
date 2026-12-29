@@ -3,4 +3,9 @@
 
 .. currentmodule:: quantax.optimizer
 
-.. autofunction:: block_pinv_eig
+.. autoclass:: block_pinv_eig()
+   :show-inheritance:
+   :members:
+   :inherited-members:
+
+   .. automethod:: __init__

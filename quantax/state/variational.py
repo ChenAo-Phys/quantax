@@ -47,21 +47,27 @@ class VS_TYPE(Enum):
         or holomorphic complex -> complex
 
     1: non_holomorphic
-        Non-holomorphic complex parameters -> complex outputs
+        Non-holomorphic complex parameters -> complex outputs. The Jacobian of a
+        sample is the real matrix of two rows
 
         .. math::
 
-            ∇_θ ψ = [∇_{θ_r} ψ_r + i ∇_{θ_r} ψ_i, ∇_{θ_i} ψ_r + i ∇_{θ_i} ψ_i]
+            \begin{pmatrix} ∇_{θ_r} ψ_r & ∇_{θ_i} ψ_r \\
+            ∇_{θ_r} ψ_i & ∇_{θ_i} ψ_i \end{pmatrix}
 
     2: real_to_complex
-        Real parameters -> complex outputs
+        Real parameters -> complex outputs. The Jacobian of a sample is the real
+        matrix of two rows
 
         .. math::
 
-            ∇_θ ψ = ∇_θ ψ_r + i ∇_θ ψ_i
+            \begin{pmatrix} ∇_θ ψ_r \\ ∇_θ ψ_i \end{pmatrix}
 
-    Check the table below for the size and data type of gradient matrices with
-    :math:`N_s` sampels and :math:`N_p` parameters.
+    Here :math:`ψ_r` and :math:`ψ_i` stand for the real and imaginary parts of
+    :math:`\log ψ`. The rows of the samples follow each other, so the real and
+    imaginary parts of a sample are adjacent rows, and the SR equation is a real
+    one. Check the table below for the size and data type of gradient matrices with
+    :math:`N_s` samples and :math:`N_p` parameters.
 
     .. list-table::
         :widths: 25 25 20 20
@@ -80,11 +86,11 @@ class VS_TYPE(Enum):
             - :math:`N_p \times N_p` complex
             - :math:`N_s \times N_s` complex
         *   - 1: non_holomorphic
-            - :math:`N_s \times 2N_p` complex
+            - :math:`2N_s \times 2N_p` real
             - :math:`2N_p \times 2N_p` real
             - :math:`2N_s \times 2N_s` real
         *   - 2: real_to_complex
-            - :math:`N_s \times N_p` complex
+            - :math:`2N_s \times N_p` real
             - :math:`N_p \times N_p` real
             - :math:`2N_s \times 2N_s` real
     """
@@ -544,11 +550,9 @@ class Variational(State):
         )
 
     def _init_backward(self, mesh: Mesh | None = None) -> None:
-        """
-        Generate functions for computing 1/ψ dψ/dθ.
-        """
+        """Generate functions for computing 1/ψ dψ/dθ."""
 
-        def grad_fn(model: eqx.Module, s: jax.Array) -> jax.Array:
+        def grad_fn(model: eqx.Module, s: jax.Array, pad_nparams: int) -> jax.Array:
             s_symm = self.symm.get_symm_spins(s)
 
             def log_psi(model: Callable[[jax.Array], PsiArray]) -> jax.Array:
@@ -568,52 +572,69 @@ class Variational(State):
 
             if self.vs_type == VS_TYPE.real_or_holomorphic:
                 grad = jax.grad(out_fn, holomorphic=self.holomorphic)(params)
-                grad = tree_fully_flatten(grad)
-            elif self.vs_type == VS_TYPE.real_to_complex:
+                J = tree_fully_flatten(grad).astype(get_default_dtype())
+                return jnp.pad(J, (0, pad_nparams))
+
+            # the real and imaginary parts of the Jacobian, see VS_TYPE
+            if self.vs_type == VS_TYPE.real_to_complex:
                 grad_real = jax.grad(lambda p: out_fn(p).real)(params)
                 grad_imag = jax.grad(lambda p: out_fn(p).imag)(params)
-                grad = jax.lax.complex(
-                    tree_fully_flatten(grad_real), tree_fully_flatten(grad_imag)
-                )
-            else:  # non_holomorphic: stack derivatives w.r.t. Re(theta), Im(theta)
+                Jr = tree_fully_flatten(grad_real)
+                Ji = tree_fully_flatten(grad_imag)
+            else:  # non_holomorphic: derivatives w.r.t. Re(theta), then Im(theta)
                 params_real, params_imag = tree_split_cpl(params)
                 out_ri = lambda pr, pi: out_fn(tree_combine_cpl(pr, pi))
                 grad_real = jax.grad(lambda pr, pi: out_ri(pr, pi).real, argnums=(0, 1))
                 grad_imag = jax.grad(lambda pr, pi: out_ri(pr, pi).imag, argnums=(0, 1))
                 dr = grad_real(params_real, params_imag)
                 di = grad_imag(params_real, params_imag)
-                grad_wrt_real = jax.lax.complex(
-                    tree_fully_flatten(dr[0]), tree_fully_flatten(di[0])
-                )
-                grad_wrt_imag = jax.lax.complex(
-                    tree_fully_flatten(dr[1]), tree_fully_flatten(di[1])
-                )
-                grad = jnp.concatenate([grad_wrt_real, grad_wrt_imag])
+                Jr = jnp.concatenate([tree_fully_flatten(d) for d in dr])
+                Ji = jnp.concatenate([tree_fully_flatten(d) for d in di])
 
-            return grad.astype(get_default_dtype())
+            real_dtype = jnp.finfo(get_default_dtype()).dtype
+            J = jnp.stack([Jr, Ji]).astype(real_dtype)
+            return jnp.pad(J, ((0, 0), (0, pad_nparams)))
 
+        # The zero columns of `pad_nparams` are generated with the gradient of each sample,
+        # which unlike padding the whole matrix doesn't need a second one in memory.
+        #
         # shard_map in jit_chunk_vmap keeps each device's per-sample conv weight-gradient
         # local. With several symmetry images per sample, XLA cannot partition this
         # grouped conv and all-gathers the batch, so the Jacobian would scale with nodes.
-        self._grad_vmap = jit_chunk_vmap(
-            grad_fn, in_axes=(None, 0), chunk_size=self.backward_chunk, mesh=mesh
+        grad_chunked = jit_chunk_vmap(
+            grad_fn, in_axes=(None, 0, None), chunk_size=self.backward_chunk, mesh=mesh
         )
 
-    def jacobian(self, s: jax.Array) -> jax.Array:
+        def jacobian_fn(model: PyTree, s: jax.Array, pad_nparams: int = 0) -> jax.Array:
+            J = grad_chunked(model, s, pad_nparams)
+            return J.reshape(-1, J.shape[-1])
+
+        self._grad_vmap = eqx.filter_jit(jacobian_fn)
+
+    def jacobian(self, s: jax.Array, *, pad_nparams: int = 0) -> jax.Array:
         r"""
-        Compute the jacobian matrix :math:`\frac{1}{\psi} \frac{\partial \psi}{\partial \theta}`.
-        See `~quantax.state.VS_TYPE` for the definition of jacobian for different kinds
-        of networks.
+        Compute the jacobian matrix
+        :math:`\frac{1}{\psi} \frac{\partial \psi}{\partial \theta}`. See
+        `~quantax.state.VS_TYPE` for the definition of jacobian for different kinds of
+        networks.
 
         :param s:
             The input spin/fermion configurations with entries :math:`\pm 1`.
 
+        :param pad_nparams:
+            The number of zero columns appended to the jacobian matrix, default to 0.
+
         :return:
             A 2D jacobian matrix with the first dimension for different inputs and
             the second dimension for different parameters. The order of parameters are
-            the same as `~quantax.state.Variational.get_params_flatten`.
+            the same as `~quantax.state.Variational.get_params_flatten`, with the
+            derivatives w.r.t. the real parts of the parameters before the ones w.r.t.
+            the imaginary parts for non-holomorphic states. For non-holomorphic and
+            real-to-complex states, the matrix is real with twice as many rows as
+            inputs: rows ``2 i`` and ``2 i + 1`` are the real and imaginary parts of
+            the Jacobian of input ``i``.
         """
-        return self._grad_vmap(self.model, s)
+        return self._grad_vmap(self.model, s, pad_nparams)
 
     def partition(self, model: PyTree = None) -> tuple[PyTree, PyTree]:
         """

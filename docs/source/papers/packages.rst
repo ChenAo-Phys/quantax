@@ -19,11 +19,6 @@ Equinox
 - Codebase: `Equinox Github <https://github.com/patrick-kidger/equinox>`_
 - Paper: `arxiv:2111.00254 <https://arxiv.org/abs/2111.00254>`_
 
-Lineax
-
-- Codebase: `Lineax Github <https://github.com/patrick-kidger/lineax>`_
-- Paper: `arXiv:2311.17283 <https://arxiv.org/abs/2311.17283>`_
-
 lrux
 
 - Codebase: `lrux Github <https://github.com/ChenAo-Phys/lrux/tree/main>`_

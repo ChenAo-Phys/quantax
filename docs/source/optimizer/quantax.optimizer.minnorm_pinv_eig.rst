@@ -3,4 +3,9 @@
 
 .. currentmodule:: quantax.optimizer
 
-.. autofunction:: minnorm_pinv_eig
+.. autoclass:: minnorm_pinv_eig()
+   :show-inheritance:
+   :members:
+   :inherited-members:
+
+   .. automethod:: __init__

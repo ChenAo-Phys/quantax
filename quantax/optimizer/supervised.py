@@ -3,7 +3,8 @@ from pathlib import Path
 import jax
 
 from .qngd import StochasticQNGD, ExactQNGD
-from .updater import AdamUpdater
+from .updater import PlainUpdater, AdamUpdater
+from .solver import Solver
 from .gradient import OverlapGrad
 from ..symmetry import Symmetry
 from ..state import State, Variational
@@ -19,7 +20,7 @@ class Supervised(StochasticQNGD):
         self,
         state: Variational,
         target_state: State,
-        solver: Callable[..., jax.Array] | None = None,
+        solver: Solver | Callable[..., jax.Array] | None = None,
         file: str | Path | BinaryIO | None = None,
         clip: float | None = None,
     ):
@@ -31,7 +32,8 @@ class Supervised(StochasticQNGD):
             The target state to be approximated.
 
         :param solver:
-            The numerical solver for the matrix inverse, default to `~quantax.optimizer.auto_shift_eig`.
+            The numerical solver for the matrix inverse, a `~quantax.optimizer.Solver`
+            or a function of A and b, default to `~quantax.optimizer.auto_shift_eig`.
 
         :param file:
             The file with stored buffers of the optimizer.
@@ -40,7 +42,8 @@ class Supervised(StochasticQNGD):
             The clipping value of the centered amplitude ratios, default to no clipping.
         """
         grad = OverlapGrad(target_state, clip)
-        StochasticQNGD.__init__(self, state, grad, solver=solver, file=file)
+        updater = PlainUpdater(solver)
+        StochasticQNGD.__init__(self, state, grad, updater=updater, file=file)
 
 
 class SupervisedAdam(StochasticQNGD):
@@ -53,7 +56,7 @@ class SupervisedAdam(StochasticQNGD):
         self,
         state: Variational,
         target_state: State,
-        solver: Callable[..., jax.Array] | None = None,
+        solver: Solver | Callable[..., jax.Array] | None = None,
         file: str | Path | BinaryIO | None = None,
         clip: float | None = None,
         mu: float = 0.95,
@@ -67,7 +70,8 @@ class SupervisedAdam(StochasticQNGD):
             The target state to be approximated.
 
         :param solver:
-            The numerical solver for the matrix inverse, default to `~quantax.optimizer.auto_shift_eig`.
+            The numerical solver for the matrix inverse, a `~quantax.optimizer.Solver`
+            or a function of A and b, default to `~quantax.optimizer.auto_shift_eig`.
 
         :param file:
             The file with stored buffers of the optimizer.
@@ -82,10 +86,8 @@ class SupervisedAdam(StochasticQNGD):
             The second order momentum factor.
         """
         grad = OverlapGrad(target_state, clip)
-        updater = AdamUpdater(mu, beta)
-        StochasticQNGD.__init__(
-            self, state, grad, solver=solver, file=file, updater=updater
-        )
+        updater = AdamUpdater(solver, mu, beta)
+        StochasticQNGD.__init__(self, state, grad, updater=updater, file=file)
 
 
 class SupervisedExact(ExactQNGD):
@@ -98,7 +100,7 @@ class SupervisedExact(ExactQNGD):
         self,
         state: Variational,
         target_state: State,
-        solver: Callable[..., jax.Array] | None = None,
+        solver: Solver | Callable[..., jax.Array] | None = None,
         symm: Symmetry | None = None,
     ):
         r"""
@@ -109,11 +111,13 @@ class SupervisedExact(ExactQNGD):
             The target state to be approximated.
 
         :param solver:
-            The numerical solver for the matrix inverse, default to `~quantax.optimizer.auto_shift_eig`.
+            The numerical solver for the matrix inverse, a `~quantax.optimizer.Solver`
+            or a function of A and b, default to `~quantax.optimizer.auto_shift_eig`.
 
         :param symm:
             Symmetry used to construct the Hilbert space, default to be the symmetry
             of the variational state.
         """
         grad = OverlapGrad(target_state)
-        ExactQNGD.__init__(self, state, grad, solver=solver, symm=symm)
+        updater = PlainUpdater(solver)
+        ExactQNGD.__init__(self, state, grad, updater=updater, symm=symm)

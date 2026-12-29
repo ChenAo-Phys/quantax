@@ -16,14 +16,15 @@ from quantax.state import Variational, VS_TYPE
 from quantax.model import SingleDense, RBM_Dense
 from quantax.sampler import Samples
 from quantax.utils import ints_to_array, to_distributed_array
-from quantax.optimizer.qngd import _accepts_diag_preconditioner
 
 from _dtype import use_dtype
 
 # A genuinely non-holomorphic complex activation (the conj term breaks holomorphy).
 NONHOLO_ACT = lambda z: jnp.cosh(z) + 0.3 * jnp.conj(z)
-# A real-parameter network with complex output (a pure phase): real_to_complex.
-PHASE_ACT = lambda x: jnp.exp(1j * x)
+# A real-parameter network with complex output: real_to_complex. Unlike a pure
+# phase, it gives non-zero real and imaginary parts of the Jacobian of log(psi), and
+# |0.5 + exp(ix)| >= 0.5 keeps psi away from 0.
+R2C_ACT = lambda x: 0.5 + jnp.exp(1j * x)
 
 
 def make_state(kind, L=4, features=2):
@@ -48,7 +49,7 @@ def make_state(kind, L=4, features=2):
     elif kind == "real_to_complex":
         use_dtype(jnp.complex128)
         Chain(L, boundary=1)
-        model = SingleDense(features, PHASE_ACT, dtype=jnp.float64)
+        model = SingleDense(features, R2C_ACT, dtype=jnp.float64)
     else:
         raise ValueError(kind)
     return Variational(model)
@@ -106,11 +107,100 @@ def _weights(samples):
     return np.asarray(r)
 
 
+def real_rows(state):
+    """
+    Whether the Jacobian of ``state`` is real with the real and imaginary parts of
+    each sample in two adjacent rows: non-holomorphic and real-to-complex states.
+    """
+    return state.vs_type != VS_TYPE.real_or_holomorphic
+
+
+def as_complex(J, state):
+    """
+    The Jacobian (or Obar) ``J`` of ``state`` as one complex numpy matrix of a row
+    per sample. Unless the state is real or holomorphic, rows 2 i and 2 i + 1 of
+    ``J`` are the real and imaginary parts of sample i. They are copied as they are,
+    so a NaN in one of them doesn't spread to the other.
+    """
+    J = np.asarray(J)
+    if not real_rows(state):
+        return J
+    J = J.reshape(-1, 2, J.shape[-1])
+    out = J[:, 0].astype(np.result_type(J.dtype, np.complex64))
+    out.imag = J[:, 1]
+    return out
+
+
+def to_rows(Z):
+    """
+    The complex matrix or vector ``Z`` of a row per sample as the real one with the
+    real and imaginary parts of each sample in two adjacent rows, the inverse of
+    `as_complex`.
+    """
+    Z = np.asarray(Z)
+    return np.stack([Z.real, Z.imag], axis=1).reshape(2 * Z.shape[0], *Z.shape[1:])
+
+
+def check_ebar(Ebar, state, expected, **tol):
+    """
+    Compare Ebar from get_Ebar with the complex ``expected`` of an entry per sample.
+    For non-holomorphic and real-to-complex states it's real with the real and
+    imaginary parts of each sample in adjacent entries, like the rows of Obar.
+    """
+    if real_rows(state):
+        expected = to_rows(expected)
+    Ebar = np.asarray(Ebar)
+    assert Ebar.dtype == expected.dtype and Ebar.shape == expected.shape
+    np.testing.assert_allclose(Ebar, expected, **tol)
+
+
+def ncols(state):
+    """
+    The number of columns of the Jacobian: the parameters, or for non-holomorphic
+    states their real and imaginary parts.
+    """
+    if state.vs_type == VS_TYPE.non_holomorphic:
+        return 2 * state.nparams
+    return state.nparams
+
+
+def check_obar(Obar, state, nsamples):
+    """
+    Obar of ``nsamples`` samples from get_Obar as one complex numpy array of a row
+    per sample, after checking its layout: real with two rows per sample for
+    non-holomorphic and real-to-complex states, like their Jacobian, and of the
+    default dtype with a row per sample otherwise.
+    """
+    dtype = np.dtype(qtx.get_default_dtype())
+    nrows = nsamples
+    if real_rows(state):
+        dtype = np.finfo(dtype).dtype
+        nrows *= 2
+    assert Obar.dtype == dtype and Obar.shape == (nrows, ncols(state))
+    return as_complex(Obar, state)
+
+
 def ref_obar(state, samples):
-    """StochasticQNGD.get_Obar: center by the unweighted mean, scale by sqrt(w/N)."""
-    Omat = np.asarray(state.jacobian(samples.spins))
+    """
+    StochasticQNGD.get_Obar: center by the unweighted mean, scale by sqrt(w/N), as
+    one complex matrix of a row per sample.
+    """
+    Omat = as_complex(state.jacobian(samples.spins), state)
     factor = np.sqrt(_weights(samples) / samples.nsamples)[:, None]
     return (Omat - Omat.mean(axis=0, keepdims=True)) * factor
+
+
+def ref_exact_obar(J, psi, state):
+    """
+    ExactQNGD.get_Obar for the Jacobian ``J`` of ``state`` and the normalized
+    amplitudes ``psi``: psi-weighted Jacobian with its non-finite entries zeroed,
+    projected out of psi, as one complex matrix of a row per basis state.
+    """
+    psi = np.asarray(psi)
+    with np.errstate(invalid="ignore"):  # e.g. inf - inf from a non-finite entry
+        Omat = as_complex(J, state) * psi[:, None]
+    Omat = np.where(np.isfinite(Omat), Omat, 0)
+    return Omat - psi[:, None] * (psi.conj() @ Omat)[None, :]
 
 
 def _componentwise_clip(x, lo, hi):
@@ -122,7 +212,8 @@ def _componentwise_clip(x, lo, hi):
 
 def ref_energy_ebar(state, H, samples, clip=None):
     """
-    SR.get_Ebar and its statistics: returns (Ebar, energy, VarE). The energy and
+    SR.get_Ebar as one complex vector of an entry per sample, see `check_ebar`, and
+    its statistics: returns (Ebar, energy, VarE). The energy and
     variance use the weighted mean of the UNCLIPPED local energies, while Ebar
     clips to Emean +- clip*sigma (real/imag parts independently, shared sigma)
     and centers at the unweighted mean. ``clip`` must match the EnergyGrad under
@@ -143,7 +234,7 @@ def ref_energy_ebar(state, H, samples, clip=None):
 
 
 def ref_overlap_ebar(state, target_state, samples, clip=None):
-    """Supervised.get_Ebar."""
+    """Supervised.get_Ebar as one complex vector of an entry per sample."""
     psi = np.asarray(samples.psi if samples.psi is not None else state(samples.spins))
     w = _weights(samples)
     phi = np.asarray(target_state(samples.spins))
@@ -155,52 +246,68 @@ def ref_overlap_ebar(state, target_state, samples, clip=None):
 
 
 def ref_pack(vs_type, imag_time, Obar, Ebar):
-    """The vs_type packing of QNGD.solve, producing the (A, b) fed to the solver."""
+    """
+    The equation solved by QNGD.solve, as (A, b) fed to the solver, from the complex
+    Obar and Ebar of a row per sample. Unless the state is real or holomorphic, the
+    equation is real with the real and imaginary parts of each sample in adjacent
+    rows, see `quantax.state.VS_TYPE`.
+    """
+    b = Ebar if imag_time else 1j * Ebar
     if vs_type == VS_TYPE.real_or_holomorphic:
-        return Obar, (Ebar if imag_time else 1j * Ebar)
-    A = np.concatenate([Obar.real, Obar.imag], axis=0)
-    if imag_time:
-        b = np.concatenate([Ebar.real, Ebar.imag])
-    else:
-        b = np.concatenate([-Ebar.imag, Ebar.real])
-    return A, b
+        return Obar, b
+    return to_rows(Obar), to_rows(b)
 
 
 def ref_unpack(vs_type, step):
     if vs_type == VS_TYPE.non_holomorphic:
         step = step.reshape(2, -1)
         step = step[0] + 1j * step[1]
-    return step.astype(np.dtype(qtx.get_default_dtype()))
+    # in the default precision, real for real parameters
+    dtype = np.dtype(qtx.get_default_dtype())
+    if vs_type == VS_TYPE.real_to_complex:
+        dtype = np.finfo(dtype).dtype
+    return step.astype(dtype)
 
 
-def ref_solve(
-    state, solver, Obar, Ebar, imag_time=True, diag_preconditioner=None, **solver_kwargs
-):
+def ref_step_dtype(vs_type):
     """
-    QNGD.solve_equation: vs_type packing around an arbitrary solver callable,
-    plus the diag_preconditioner handling. Solvers that declare the argument get
-    it passed through; the rest get the emulated right preconditioning
-    ``solve(A / d) / d`` on the packed system.
+    The dtype of the steps of the updaters and their buffers: real unless the
+    state is real or holomorphic, whose equation is real, the default dtype
+    otherwise.
+    """
+    dtype = np.dtype(qtx.get_default_dtype())
+    if vs_type == VS_TYPE.real_or_holomorphic:
+        return dtype
+    return np.finfo(dtype).dtype
+
+
+def ref_solve_cols(state, solver, Obar, Ebar, imag_time=True):
+    """
+    The vs_type packing of QNGD.solve around an arbitrary solver callable, with the
+    solution in the space of the columns of Obar (for non-holomorphic states the
+    real and imaginary parts of the parameters), as the updaters get it.
     """
     A, b = ref_pack(state.vs_type, imag_time, Obar, Ebar)
     A, b = jnp.asarray(A), jnp.asarray(b)
-    if diag_preconditioner is None:
-        step = np.asarray(solver(A, b, **solver_kwargs))
-    elif _accepts_diag_preconditioner(solver):
-        step = np.asarray(
-            solver(A, b, diag_preconditioner=diag_preconditioner, **solver_kwargs)
-        )
-    else:
-        d = np.asarray(diag_preconditioner)
-        step = np.asarray(solver(A / d, b, **solver_kwargs)) / d
+    step = np.asarray(solver(A, b))
+    return step.astype(ref_step_dtype(state.vs_type))
+
+
+def ref_solve(state, solver, Obar, Ebar, imag_time=True):
+    """QNGD.solve with a plain update: the solution as a step of the parameters."""
+    step = ref_solve_cols(state, solver, Obar, Ebar, imag_time)
     return ref_unpack(state.vs_type, step)
 
 
-def ref_spring_step(state, solver, Obar, Ebar, phi, mu):
-    """One SPRING.solve; the returned step is also the new phi buffer."""
+def ref_spring_step(state, solver, Obar, Ebar, bufs, mu):
+    """
+    One SPRING.solve; returns (step, new buffers), the buffers in the space of the
+    columns of Obar like the steps of the updater.
+    """
+    phi = bufs["phi"]
     Ebar = Ebar - mu * (Obar @ phi)
-    step = ref_solve(state, solver, Obar, Ebar)
-    return step + mu * phi
+    step = ref_solve_cols(state, solver, Obar, Ebar) + mu * phi
+    return ref_unpack(state.vs_type, step), {"phi": step}
 
 
 def ref_march_step(state, solver, Obar, Ebar, bufs, mu, beta):
@@ -208,18 +315,18 @@ def ref_march_step(state, solver, Obar, Ebar, bufs, mu, beta):
     phi, v = bufs["phi"], bufs["v"]
     Ebar = Ebar - mu * (Obar @ phi)
     V = v**0.25 + 1e-8
-    step = ref_solve(state, solver, Obar / V[None, :], Ebar) / V
+    step = ref_solve_cols(state, solver, Obar / V[None, :], Ebar) / V
     step = step + mu * phi
-    return step, {"phi": step, "v": beta * v + np.abs(step - phi) ** 2}
+    new_bufs = {"phi": step, "v": beta * v + np.abs(step - phi) ** 2}
+    return ref_unpack(state.vs_type, step), new_bufs
 
 
 def ref_adam_step(state, solver, Obar, Ebar, bufs, mu, beta):
     """
     One AdamSR.solve; returns (step, new buffers). The second solve applies the
-    diagonal preconditioner V, passed natively to solvers that accept it and
-    emulated as ``solve(Obar / V) / V`` otherwise (see ``ref_solve``).
+    diagonal right preconditioner V as ``solve(Obar / V) / V``.
     """
-    g = ref_solve(state, solver, Obar, Ebar)
+    g = ref_solve_cols(state, solver, Obar, Ebar)
     t = bufs["t"] + 1
     m = mu * bufs["m"] + (1 - mu) * g
     v = beta * bufs["v"] + (1 - beta) * np.abs(g) ** 2
@@ -227,8 +334,8 @@ def ref_adam_step(state, solver, Obar, Ebar, bufs, mu, beta):
     vhat = v / (1 - beta**t)
     V = vhat**0.25 + 1e-8
     Ebar = Ebar - Obar @ mhat
-    step = ref_solve(state, solver, Obar, Ebar, diag_preconditioner=jnp.asarray(V))
-    return step + mhat, {"m": m, "v": v, "t": t}
+    step = ref_solve_cols(state, solver, Obar / V[None, :], Ebar) / V + mhat
+    return ref_unpack(state.vs_type, step), {"m": m, "v": v, "t": t}
 
 
 def ref_sgd_step(state, Obar, Ebar, imag_time=True):

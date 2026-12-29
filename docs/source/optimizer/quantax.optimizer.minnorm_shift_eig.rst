@@ -3,4 +3,9 @@
 
 .. currentmodule:: quantax.optimizer
 
-.. autofunction:: minnorm_shift_eig
+.. autoclass:: minnorm_shift_eig()
+   :show-inheritance:
+   :members:
+   :inherited-members:
+
+   .. automethod:: __init__

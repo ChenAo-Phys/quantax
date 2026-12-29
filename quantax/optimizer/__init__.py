@@ -4,9 +4,10 @@ from .gradient import EnergyGrad, OverlapGrad
 from .sr import SR, SPRING, MARCH, ER, AdamSR, TimeEvol
 from .supervised import Supervised, SupervisedAdam, SupervisedExact
 from .solver import (
+    SOLVER_TYPE,
+    Solver,
     pinvh_solve,
-    lstsq_cg,
-    minnorm_cg,
+    lsqr,
     lsmr,
     minnorm_shift_eig,
     lstsq_shift_eig,

@@ -14,18 +14,19 @@ tolerances. SR at the default float32 precision, fed by a quantax sampler, is
 exercised end to end by tests/optimizer/test_vmc_loop.py.
 """
 
+from types import SimpleNamespace
 import numpy as np
 import jax
 import jax.numpy as jnp
 import pytest
 from quantax.sites import Chain
-from quantax.state import Variational
+from quantax.state import Variational, VS_TYPE
 from quantax.model import RBM_Dense, Jastrow
 from quantax.operator import Ising
 from quantax.sampler import Samples
 from quantax.symmetry import Identity, TransND
 from quantax.optimizer import SR, SPRING, MARCH, AdamSR, ER, auto_shift_eig
-from quantax.optimizer import EnergyGrad
+from quantax.optimizer import EnergyGrad, ExactQNGD, AdamUpdater
 from quantax.utils import to_distributed_array, to_replicated_array
 
 from _dtype import use_dtype
@@ -34,9 +35,18 @@ from _refs import (
     make_samples,
     padded_basis,
     prob_only,
+    real_rows,
+    as_complex,
+    ncols,
+    check_ebar,
+    check_obar,
     ref_obar,
+    ref_exact_obar,
     ref_energy_ebar,
     ref_solve,
+    ref_solve_cols,
+    ref_step_dtype,
+    ref_unpack,
     ref_spring_step,
     ref_march_step,
     ref_adam_step,
@@ -107,9 +117,14 @@ class _StubHamiltonian:
         return self._eloc
 
 
+def _stub_state(vs_type=VS_TYPE.real_or_holomorphic):
+    # EnergyGrad only reads vs_type of the state when the Hamiltonian is stubbed
+    return SimpleNamespace(vs_type=vs_type)
+
+
 def _stub_samples(n, r=None):
     # EnergyGrad only reads r and nsamples of the samples when the Hamiltonian is
-    # stubbed, so no state or psi is needed
+    # stubbed, so no psi is needed
     spins = np.random.default_rng(0).choice([-1, 1], size=(n, 4)).astype(np.int8)
     if r is not None:
         r = to_distributed_array(jnp.asarray(r))
@@ -128,7 +143,8 @@ def test_eloc_clip_bounds_outliers_and_keeps_stats(x64):
     samples = _stub_samples(n)
 
     grad = EnergyGrad(H, clip=clip)
-    Ebar = np.asarray(grad.ebar(None, samples.spins))  # raw spins are wrapped
+    # raw spins are wrapped
+    Ebar = np.asarray(grad.get_Ebar(_stub_state(), samples.spins))
     Ebar_ref, _, _ = ref_energy_ebar(None, H, samples, clip=clip)
     _assert_close(Ebar, Ebar_ref, rtol=1e-12)
 
@@ -146,8 +162,9 @@ def test_eloc_clip_bounds_outliers_and_keeps_stats(x64):
 
 def test_eloc_clip_complex_componentwise(x64):
     # Complex local energies: real/imag parts clip independently with the
-    # shared sigma = sqrt(VarE); the dtype stays complex. One outlier per component
-    # and side engages that bound of that component only.
+    # shared sigma = sqrt(VarE). One outlier per component and side engages that bound
+    # of that component only. Ebar is complex for a holomorphic state, and otherwise
+    # real with the real and imaginary parts of each sample in adjacent entries.
     use_dtype(jnp.complex128)
     n, clip = NS, 1.0
     rng = np.random.default_rng(3)
@@ -160,10 +177,12 @@ def test_eloc_clip_complex_componentwise(x64):
     samples = _stub_samples(n)
 
     grad = EnergyGrad(H, clip=clip)
-    Ebar = np.asarray(grad.ebar(None, samples))
-    assert np.iscomplexobj(Ebar)
     Ebar_ref, _, VarE_ref = ref_energy_ebar(None, H, samples, clip=clip)
-    _assert_close(Ebar, Ebar_ref, rtol=1e-12)
+    assert np.iscomplexobj(Ebar_ref)
+    for vs_type in VS_TYPE:
+        state = _stub_state(vs_type)
+        Ebar = grad.get_Ebar(state, samples)
+        check_ebar(Ebar, state, Ebar_ref, rtol=1e-12, atol=1e-14)
 
     # each outlier exceeds the threshold in its own component only, while the other
     # samples stay within it, so the componentwise reference differs from clipping
@@ -192,7 +211,7 @@ def test_ebar_excludes_nonfinite_samples(x64):
 
     grad = EnergyGrad(H, clip=clip)
     with pytest.warns(UserWarning, match="3 sample.*non-finite local energy"):
-        Ebar = np.asarray(grad.ebar(None, _stub_samples(n, r)))
+        Ebar = np.asarray(grad.get_Ebar(_stub_state(), _stub_samples(n, r)))
 
     assert np.all(np.isfinite(Ebar))
     np.testing.assert_array_equal(Ebar[~good], 0.0)
@@ -236,7 +255,7 @@ def test_wrappers_pass_arguments_through(x64):
         _assert_close(opt.get_Ebar(samples), unclipped)
         assert opt.imag_time is True
         opt = cls(state, H, imag_time=False, solver=solver)
-        assert opt.imag_time is False and opt._solver is solver
+        assert opt.imag_time is False and opt.solver is solver
 
 
 # ====================================================================
@@ -253,6 +272,14 @@ def _two_step_data(state, H, seeds=(0, 1)):
     return out
 
 
+def _atol(ref):
+    # The rounding error of a solve scales with the whole step, so its small
+    # components need an absolute tolerance on that scale: 1e-10 of the largest one,
+    # far above the round-off of these solves (up to 2e-12 of it observed) and far
+    # below the error of a wrong step.
+    return 1e-10 * np.max(np.abs(ref))
+
+
 def _assert_two_steps(opt, data, ref_step, bufs, rtol):
     """
     Two steps of ``opt`` against ``ref_step(Obar, Ebar, bufs) -> (step, bufs)``,
@@ -261,38 +288,63 @@ def _assert_two_steps(opt, data, ref_step, bufs, rtol):
     reference step is conditioned on the realized buffers to avoid compounding the
     step-1 round-off through another 1/V rescaling. The buffers after step 2 are
     the first to depend on non-trivial previous buffers (phi = 0, v = 1 or 0 at
-    step 1). Returns the last step and the reference buffers after it.
+    step 1). The buffers keep the dtypes of the initial reference buffers, apart from
+    the step counter "t". Returns the last step and the reference buffers after it.
     """
+    dtypes = {k: np.asarray(b).dtype for k, b in bufs.items() if k != "t"}
+
+    def assert_buffers(ref_bufs, rtol):
+        for k in bufs:
+            ref = ref_bufs[k]
+            _assert_close(opt._buffers[k], ref, rtol=rtol, atol=_atol(ref) + 1e-14)
+        assert {k: opt._buffers[k].dtype for k in dtypes} == dtypes
+
     new_bufs = bufs
     for i, (samples, Obar, Ebar) in enumerate(data):
-        for k in bufs:
-            _assert_close(opt._buffers[k], new_bufs[k], rtol=rtol[0], atol=1e-12)
+        assert_buffers(new_bufs, rtol[0])
         bufs = {k: np.asarray(opt._buffers[k]) for k in bufs}
         step = np.asarray(opt.get_step(samples))
         ref, new_bufs = ref_step(Obar, Ebar, bufs)
-        _assert_close(step, ref, rtol=rtol[i], atol=1e-12)
-    for k in bufs:
-        _assert_close(opt._buffers[k], new_bufs[k], rtol=rtol[-1], atol=1e-12)
+        _assert_close(step, ref, rtol=rtol[i], atol=_atol(ref))
+    assert_buffers(new_bufs, rtol[-1])
     return step, new_bufs
 
 
-def test_momentum_optimizers_two_steps(x64):
+@pytest.mark.parametrize(
+    "kind, features",
+    [
+        ("holomorphic", NS // 4 + 1),
+        ("non_holomorphic", NS // 4 + 1),
+        ("real_to_complex", NS // 2 + 1),
+    ],
+)
+def test_momentum_optimizers_two_steps(kind, features, x64):
     # Two steps of SPRING, MARCH and AdamSR against the numpy references, with
     # non-default hyperparameters so that their pass-through is pinned too. With
-    # more parameters than samples (the MinSR regime), the diagonal preconditioner
-    # of MARCH and AdamSR changes the min-norm solution, so it is pinned as well.
-    # The default eig-family solver has no native diag_preconditioner and gets the
-    # emulated right preconditioning, which the references reproduce.
-    state = make_state("holomorphic", features=8)  # nparams = 40 > NS
+    # more columns than rows of the equation (the MinSR regime), the diagonal
+    # preconditioner of MARCH and AdamSR changes the min-norm solution, so it is
+    # pinned as well. It is applied as right preconditioning, solve(Obar / V) / V,
+    # which the references reproduce. Unless the state is holomorphic, the real
+    # equation of the real and imaginary rows of Obar has 2 NS rows, and its real
+    # solution lives in the real buffers: for non-holomorphic states the real and
+    # imaginary parts of the parameters, 2 nparams real numbers, and the real
+    # parameters of real-to-complex states. The states have 5 parameters per feature,
+    # and the features grow with NS to stay in the MinSR regime for any device count.
+    # For NS = 32, nparams = 45 > NS (holomorphic), 2 nparams = 90 > 2 NS
+    # (non_holomorphic) and nparams = 85 > 2 NS (real_to_complex). They aren't multiples
+    # of 4 devices, for which get_Obar appends zero columns.
+    state = make_state(kind, features=features)
     H = Ising(h=1.0)
     solver = auto_shift_eig()
     mu, beta = 0.8, 0.9
     data = _two_step_data(state, H)
-    zeros = np.zeros(state.nparams, dtype=np.complex128)
+    nsteps = ncols(state)
+    dtype = ref_step_dtype(state.vs_type)
+    zeros = np.zeros(nsteps, dtype=dtype)
+    real_zeros = np.zeros(nsteps, dtype=np.finfo(dtype).dtype)
 
     def spring(Obar, Ebar, bufs):
-        step = ref_spring_step(state, solver, Obar, Ebar, bufs["phi"], mu)
-        return step, {"phi": step}
+        return ref_spring_step(state, solver, Obar, Ebar, bufs, mu)
 
     def march(Obar, Ebar, bufs):
         return ref_march_step(state, solver, Obar, Ebar, bufs, mu, beta)
@@ -306,17 +358,18 @@ def test_momentum_optimizers_two_steps(x64):
 
     # MARCH's "v" buffer starts at 1, so its first-step preconditioner is neutral
     opt = MARCH(state, H, solver=solver, mu=mu, beta=beta)
-    bufs = {"phi": zeros, "v": np.ones(state.nparams)}
+    bufs = {"phi": zeros, "v": real_zeros + 1}
     _assert_two_steps(opt, data, march, bufs, rtol=(1e-9, 1e-6))
 
     opt = AdamSR(state, H, solver=solver, mu=mu, beta=beta)
-    bufs = {"m": zeros, "v": np.zeros(state.nparams), "t": 0}
+    bufs = {"m": zeros, "v": real_zeros, "t": 0}
     step2, bufs2 = _assert_two_steps(opt, data, adam, bufs, rtol=(1e-9, 1e-9))
     # without the preconditioner the second solve gives a different solution, far
     # beyond the tolerance, so the references do pin its value
     _, O2, e2 = data[1]
     mhat2 = bufs2["m"] / (1 - mu ** bufs2["t"])
-    no_precond = ref_solve(state, solver, O2, e2 - O2 @ mhat2) + mhat2
+    no_precond = ref_solve_cols(state, solver, O2, e2 - O2 @ mhat2) + mhat2
+    no_precond = ref_unpack(state.vs_type, no_precond)
     assert np.max(np.abs(step2 - no_precond)) > 1e-3 * np.linalg.norm(step2)
 
 
@@ -325,24 +378,30 @@ def test_momentum_optimizers_two_steps(x64):
 # ====================================================================
 
 
-def _er_dense_reference(state, H, solver):
+def _er_dense_system(state, H):
     """
-    The ER step and energy from dense numpy algebra in the Hilbert space of the
-    state's symmetry, whose basis states are the symmetry representatives with
+    The energy, Obar and Ebar of ER from dense numpy algebra in the Hilbert space of
+    the state's symmetry, whose basis states are the symmetry representatives with
     amplitudes psi(s) / amp(s).
     """
     basis = state.symm.basis
     spins, Ns = padded_basis(state.symm)
     amp = np.asarray(basis.get_amp(basis.states))
-    assert np.ptp(np.abs(amp)) > 0  # orbits of different sizes
     psi = np.asarray(state(spins))[:Ns] / amp
     psi = psi / np.linalg.norm(psi)
 
-    Omat = np.asarray(state.jacobian(spins))[:Ns] * psi[:, None]
-    Obar = Omat - psi[:, None] * (psi.conj() @ Omat)[None, :]
+    # the rows of the basis states, two per state unless real or holomorphic
+    J = np.asarray(state.jacobian(spins))[: Ns * (2 if real_rows(state) else 1)]
+    Obar = ref_exact_obar(J, psi, state)
     Hd = np.asarray(H.todense(state.symm))
     energy = (psi.conj() @ Hd @ psi).real
     Ebar = Hd @ psi - energy * psi
+    return energy, Obar, Ebar
+
+
+def _er_dense_reference(state, H, solver):
+    """The energy and the ER step of the system of `_er_dense_system`."""
+    energy, Obar, Ebar = _er_dense_system(state, H)
     return energy, ref_solve(state, solver, Obar, Ebar)
 
 
@@ -360,6 +419,8 @@ def test_er_step_convergence_passthrough_and_nonfinite_jacobian(x64, monkeypatch
     H = Ising(h=1.0)
     solver = auto_shift_eig()
     er = ER(state, H, solver=solver)
+    basis = state.symm.basis
+    assert np.ptp(np.abs(basis.get_amp(basis.states))) > 0  # orbits of different sizes
     step = er.get_step()
     assert step.dtype == jnp.complex128
     energy, expected = _er_dense_reference(state, H, solver)
@@ -375,7 +436,7 @@ def test_er_step_convergence_passthrough_and_nonfinite_jacobian(x64, monkeypatch
 
     # the arguments reach the ExactQNGD base, e.g. the full Hilbert space for symm
     er2 = ER(state, H, imag_time=False, solver=solver, symm=Identity())
-    assert er2.imag_time is False and er2._solver is solver and er2._Ns == 16
+    assert er2.imag_time is False and er2.solver is solver and er2._Ns == 16
 
     # Non-finite Jacobian entries (e.g. from psi = 0) are zeroed before the
     # projection, so they can't spread through Omean into the whole Obar
@@ -386,14 +447,92 @@ def test_er_step_convergence_passthrough_and_nonfinite_jacobian(x64, monkeypatch
     J = np.array(state.jacobian(er._spins))
     J[0, 1] = np.nan
     J[2, 0] = np.inf
-    monkeypatch.setattr(
-        state, "jacobian", lambda s: to_distributed_array(jnp.asarray(J))
-    )
+    jacobian = lambda s, pad_nparams: to_distributed_array(jnp.asarray(J))
+    monkeypatch.setattr(state, "jacobian", jacobian)
     Obar = er.get_Obar(to_replicated_array(jnp.asarray(psi)))
     Omat = J * psi[:, None]
     Omat = np.where(np.isfinite(Omat), Omat, 0)
     expected = Omat - psi[:, None] * (psi.conj() @ Omat)[None, :]
     _assert_close(Obar, expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize("kind", ["non_holomorphic", "real_to_complex"])
+def test_er_real_rows_states(kind, x64, monkeypatch):
+    # For non-holomorphic and real-to-complex states, ER.get_Obar returns the dense
+    # Obar as a real matrix with the real and imaginary parts of each basis state in
+    # adjacent rows, and the step and energy match the dense reference, whose real
+    # equation has these rows. A non-finite Jacobian entry in either row of a basis
+    # state zeroes the complex entry, i.e. the entries of both rows, before the
+    # projection, so it can't spread through Omean into the whole Obar.
+    state = make_state(kind)
+    H = Ising(h=1.0)
+    solver = auto_shift_eig()
+    er = ER(state, H, solver=solver)
+    step = er.get_step()
+    # real for the real parameters of the real-to-complex state
+    assert step.dtype == state.dtype and step.shape == (state.nparams,)
+    energy, expected = _er_dense_reference(state, H, solver)
+    _assert_close(er.energy, energy)
+    _assert_close(step, expected, rtol=1e-8, atol=1e-12)
+
+    rng = np.random.default_rng(0)
+    nspins = er._spins.shape[0]
+    psi = rng.normal(size=nspins) + 1j * rng.normal(size=nspins)
+    psi[er._Ns :] = 0
+    psi /= np.linalg.norm(psi)
+    # rows 2 i and 2 i + 1 are the real and imaginary parts of basis state i
+    J = np.array(state.jacobian(er._spins))
+    J[0, 1] = np.nan  # in the real row of state 0 only
+    J[3, 2] = np.nan  # in the imaginary row of state 1 only
+    J[4, 0] = J[5, 0] = np.inf  # in both rows of state 2
+    jacobian = lambda s, pad_nparams: to_distributed_array(jnp.asarray(J))
+    monkeypatch.setattr(state, "jacobian", jacobian)
+    Obar = er.get_Obar(to_replicated_array(jnp.asarray(psi)))
+    Obar = check_obar(Obar, state, nspins)
+    expected = ref_exact_obar(J, psi, state)
+    # the finite part of a half non-finite entry is dropped as well
+    Omat = as_complex(J, state)
+    Omat = np.where(np.isfinite(Omat), Omat, 0) * psi[:, None]
+    _assert_close(expected, Omat - psi[:, None] * (psi.conj() @ Omat)[None, :])
+    _assert_close(Obar, expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "kind, tol", [("holomorphic", 1e-6), ("non_holomorphic", 1e-11)]
+)
+def test_exact_qngd_padded_columns(kind, tol, x64, set_memory_limit):
+    # In the MinSR regime (35 columns > 16 rows of the basis states, or 70 > 32 real
+    # ones), ExactQNGD.get_Obar appends zero columns up to a multiple of the device
+    # count like StochasticQNGD, which QNGD.solve needs to reshard Obar, by an
+    # all-to-all or, without the memory for it, in place. The first step is that of the
+    # reference without zero columns. Relative to its largest entry, the error over 5
+    # seeds is at most 2e-13 for the non-holomorphic state and 9e-8 for the holomorphic
+    # one, whose equation is ill-conditioned: a perturbation of Obar by its rounding
+    # error changes the reference as much.
+    state = make_state(kind, features=7)
+    H = Ising(h=1.0)
+    solver = auto_shift_eig()
+    mu, beta = 0.8, 0.9
+    state.symm.basis_make()
+    _, Obar, Ebar = _er_dense_system(state, H)
+    # the zero rows padding the basis enter the relative shift of the solver
+    nspins = padded_basis(state.symm)[0].shape[0]
+    Obar = np.pad(Obar, ((0, nspins - len(Obar)), (0, 0)))
+    Ebar = np.pad(Ebar, (0, nspins - len(Ebar)))
+    nsteps = ncols(state)
+    zeros = np.zeros(nsteps, ref_step_dtype(state.vs_type))
+    bufs = {"m": zeros, "v": np.abs(zeros), "t": 0}
+    expected, _ = ref_adam_step(state, solver, Obar, Ebar, bufs, mu, beta)
+
+    for limit in (None, 0):  # all-to-all, in place (for an even device count)
+        set_memory_limit(limit)
+        updater = AdamUpdater(solver, mu, beta)
+        update, shapes = updater.update, []
+        updater.update = lambda O, *args: shapes.append(O.shape) or update(O, *args)
+        step = ExactQNGD(state, EnergyGrad(H), updater=updater).get_step()
+        nrows = nspins * (2 if real_rows(state) else 1)
+        assert shapes == [(nrows, -(-nsteps // NDEV) * NDEV)]
+        _assert_close(step, expected, rtol=0, atol=tol * np.abs(expected).max())
 
 
 # ====================================================================
