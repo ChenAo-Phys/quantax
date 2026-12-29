@@ -14,8 +14,6 @@ class Translation(Symmetry):
         sector: int | Sequence[int] = 0,
     ):
         r"""
-        Translation symmetry.
-
         :param vectors:
             The translation vectors, in the unit of lattice basis vectors. They
             should be independent, i.e. no translation is reached by two different

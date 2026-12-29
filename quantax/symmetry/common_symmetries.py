@@ -44,7 +44,6 @@ def Z2Inversion(eigval: int = 1) -> Symmetry:
         An integer specifying the symmetry sector. The meaning of each number is
 
         - 1: Eigenvalue 1 after Z2 inversion
-        - 0: No Z2 inversion symmetry
         - -1: Eigenvalue -1 after Z2 inversion
     """
     if eigval not in (1, -1):
@@ -75,20 +74,17 @@ def SpinInverse(eigval: int = 1, conj: bool = False) -> Symmetry:
 
         where :math:`\bar s` is the spin-inverted configuration and
         :math:`\mathrm{sign}(s)` is the sign of reordering the fermions.
-        It reverses :math:`S^z` and the momenta, but neither :math:`S^x` nor
-        :math:`S^y`, and its square is 1 for any number of particles: it is the
-        time reversal followed by a spin rotation of :math:`\pi` around the z axis.
-        It is therefore equivalent to the time reversal for Hamiltonians conserving
-        :math:`S^z`, and unlike the time reversal it is also a symmetry in a
-        magnetic field in the x-y plane.
+        It is the time reversal followed by a spin rotation of :math:`\pi` around
+        the z axis, equivalent to the time reversal for Hamiltonians conserving
+        :math:`S^z`. It reverses :math:`S^z` and the momenta, but neither
+        :math:`S^x` nor :math:`S^y`, and its square is 1 for any number of particles.
 
         The eigenvalue of an anti-unitary symmetry is not a quantum number, as a
         state of eigenvalue -1 is :math:`i` times a state of eigenvalue 1. The
         symmetrized wave function is not holomorphic in the parameters, the
         `~quantax.symmetry.Symmetry.basis` is not available with the symmetry, and it
         can only be combined with real sectors of other symmetries. The complex
-        conjugation is trivial for a real wave function, which is symmetrized as by
-        the unitary spin inversion.
+        conjugation is trivial for a real wave function.
     """
     if eigval not in (1, -1):
         raise ValueError("'eigval' of SpinInverse should be 1 or -1.")
@@ -161,7 +157,9 @@ def LinearTransform(
 
     .. warning::
         The users are responsible to ensure that the linear transformation generates
-        a symmetry group.
+        a symmetry group. An error is raised only if it does not map the lattice to
+        itself or breaks the boundary conditions, e.g. a rotation of :math:`\pi/2`
+        with different boundaries along the two axes.
     """
     lattice = get_lattice()
     if center is None:
@@ -170,19 +168,48 @@ def LinearTransform(
         _center = np.asarray(center)
 
     coord = _standardize_coord(lattice.coord)
-    new_coord = np.einsum("ij,nj->ni", matrix, lattice.coord - _center) + _center
-    new_coord = _standardize_coord(new_coord)
+    image = np.einsum("ij,nj->ni", matrix, lattice.coord - _center) + _center
+    new_coord = _standardize_coord(image)
     match_mat = np.all(np.isclose(coord[:, None, :], new_coord[None, :, :]), axis=-1)
 
     if not np.all(np.sum(match_mat, axis=1) == 1):
         raise ValueError("The transformation does not map the lattice to itself.")
 
     generator = np.argmax(match_mat, axis=1)
+    supercell = np.asarray(lattice.shape[1:])[:, None] * lattice.basis_vectors
+
+    def wrap_sign(vectors: NDArray) -> NDArray:
+        """The product of the boundary signs of wrapping around the lattice by the
+        given vectors, or 0 if they don't connect the same sites."""
+        nwrap = np.linalg.solve(supercell.T, vectors.T).T
+        rounded = np.rint(nwrap)
+        is_wrap = np.all(np.isclose(nwrap, rounded, atol=1e-3), axis=1)
+        sign = np.prod(lattice.boundary ** np.abs(rounded).astype(np.int64), axis=1)
+        return np.where(is_wrap, sign, 0)
+
+    # Going around the lattice should give the same sign after the transformation.
+    # Otherwise no choice of the signs below gives a symmetry.
+    image_sign = wrap_sign(np.einsum("ij,nj->ni", matrix, supercell))
+    if np.any((image_sign != lattice.boundary) & (lattice.boundary != 0)):
+        raise ValueError(
+            "The transformation is not a symmetry of the lattice with extent "
+            f"{tuple(lattice.shape[1:])} and boundary {lattice.boundary.tolist()}."
+        )
+
+    # The image of the site generator[i] is the site i up to a number of wraps around
+    # the lattice, each with the boundary sign as in `Translation`.
+    generator_sign = wrap_sign(image[generator] - lattice.coord)
+
     if lattice.particle_type == PARTICLE_TYPE.spinful_fermion:
         generator = np.concatenate([generator, generator + lattice.Nsites])
-    symm = Symmetry.from_generator(generator, sector, generator_conj=conj)
+        generator_sign = np.tile(generator_sign, 2)
+    symm = Symmetry.from_generator(
+        generator, sector, generator_sign, generator_conj=conj
+    )
     if character is not None:
-        symm = Symmetry(symm._perm, character, perm_conj=symm._perm_conj)
+        symm = Symmetry(
+            symm._perm, character, symm._perm_sign, perm_conj=symm._perm_conj
+        )
     return symm
 
 

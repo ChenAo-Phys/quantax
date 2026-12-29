@@ -42,19 +42,14 @@ def test_inversion_parity_matches_bruteforce(n):
 # --- reference for the full _permutation_sign, used in integration tests ---
 
 
-def _ref_permutation_sign(spins, perm, perm_sign, Ntotal):
-    p = np.argsort(perm)
-    if Ntotal is None:
-        Nmodes = int(p.max()) + 1
-        pp = np.where(spins > 0, p, Nmodes)
-        arg = np.argsort(pp == Nmodes, kind="stable")
-        q = pp[arg]
-    else:
-        q = p[np.flatnonzero(spins > 0)[:Ntotal]]
-    sign = -1 if _bruteforce_inversion_parity(q) else 1
-    additional = np.sum((spins > 0) & (perm_sign < 0))
-    psign = 1 if additional % 2 == 0 else -1
-    return sign * psign
+def _ref_permutation_sign(spins, perm, perm_sign):
+    # The group element g maps c_i^dag to perm_sign[i] c_g(i)^dag. Its inverse maps
+    # each creation operator c_j^dag of the occupied modes j_1 < j_2 < ... of s to
+    # perm_sign[i] c_i^dag with g(i) = j, whose product is then sorted into s[perm].
+    inverse = np.argsort(perm)
+    modes = inverse[np.flatnonzero(spins > 0)]
+    sign = np.prod(perm_sign[modes].astype(np.int64))
+    return -sign if _bruteforce_inversion_parity(modes) else sign
 
 
 def _check_against_reference(syms, configs):
@@ -65,10 +60,9 @@ def _check_against_reference(syms, configs):
     assert np.any(np.asarray(perm_sign) < 0)
     batched = jax.jit(jax.vmap(_permutation_sign, in_axes=(0, None, None)))
     got = np.asarray(batched(jnp.asarray(configs), perm, perm_sign))
-    Ntotal = qtx.get_sites().Ntotal
     perm, perm_sign = np.asarray(perm), np.asarray(perm_sign)
     ref = [
-        [_ref_permutation_sign(s, p, ps, Ntotal) for p, ps in zip(perm, perm_sign)]
+        [_ref_permutation_sign(s, p, ps) for p, ps in zip(perm, perm_sign)]
         for s in configs
     ]
     assert np.array_equal(got, ref)

@@ -211,9 +211,9 @@ def test_bond_signs_are_translation_covariant(lattice, n_neighbor):
         T = Translation(vector)
         U = np.zeros((N, N))
         # the elements are the powers of the generator g, with the sign of
-        # c_i -> s_i c_g(i) stored on the site g(i)
+        # c_i -> s_i c_g(i) stored on the site i
         g = np.asarray(T._perm[1])
-        U[g, np.arange(N)] = np.asarray(T._perm_sign[1])[g]
+        U[g, np.arange(N)] = np.asarray(T._perm_sign[1])
         for bonds in shells:
             sign = lattice.sign[bonds[:, 0], bonds[:, 1]]
             h = np.zeros((N, N))

@@ -537,6 +537,22 @@ def test_matmul_applies_second_factor_first():
         assert np.allclose(P @ H, H @ P, atol=1e-5)
 
 
+@pytest.mark.parametrize("Nparticles", [2, 3])
+def test_flip_about_site_apbc(Nparticles):
+    # The reflection x -> -x about the site 0 moves all other sites across the
+    # anti-periodic boundary (regression: without their signs, it doesn't commute with
+    # the Hamiltonian). It is x -> 3 - x followed by the translation by one site, in
+    # which only the site 0 crosses the boundary: the opposite sign for each fermion.
+    configs, H, (T, F) = fock_reference(
+        _fermions([4], -1), Nparticles, [[1]], site_maps=[[3, 2, 1, 0]]
+    )
+    U = (-1) ** Nparticles * T @ F
+    sectors = [Flip(center=[0], sector=q) for q in (0, 1)]
+    for P, eigval in zip(symmetrize_matrices(sectors, configs), (1, -1)):
+        assert np.allclose(P, (np.eye(len(configs)) + eigval * U) / 2, atol=1e-6)
+        assert np.allclose(P @ H, H @ P, atol=1e-5)
+
+
 # --- anti-unitary symmetries: spin inversion followed by complex conjugation ---
 
 
