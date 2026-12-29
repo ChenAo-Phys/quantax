@@ -73,6 +73,18 @@ def test_particlehop_sector_rejects_wrong_particle_type(sampler_cls):
         sampler_cls(state, 4 * NDEV)
 
 
+@pytest.mark.parametrize(
+    "sampler_cls, particle_type",
+    [(LocalFlip, "spin"), (SiteFlip, "spinful_fermion")],
+)
+def test_spin_flips_reject_fixed_spin_numbers(sampler_cls, particle_type):
+    # the flips would leave the sector of (Nup, Ndn)
+    Chain(4, particle_type=particle_type, Nparticles=(2, 2))
+    state = _uniform_dense_state()
+    with pytest.raises(ValueError, match="fixed by `Nparticles`"):
+        sampler_cls(state, 4 * NDEV)
+
+
 def test_siteexchange_requires_particle_number():
     Chain(4, particle_type="spinful_fermion")  # Nparticles None
     state = _uniform_dense_state()

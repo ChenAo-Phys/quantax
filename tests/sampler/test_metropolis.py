@@ -196,7 +196,8 @@ def test_spinexchange_free_steps_save_evaluations():
     sampler = SpinExchange(state, n, thermal_steps=0)
     batches = _count_forward_calls(state)
     s0 = np.asarray(sampler._spins)
-    s1 = np.asarray(sampler.sweep(1).spins)
+    samples1 = sampler.sweep(1)
+    s1 = np.asarray(samples1.spins)
     assert batches == [n] * 2
     assert set(np.sum(s1 != s0, axis=1).tolist()) == {0, 2}
 
@@ -209,6 +210,8 @@ def test_spinexchange_free_steps_save_evaluations():
     sampler.sweep(nsweeps)
     assert all(b == n for b in batches)
     assert 1 <= len(batches) - 1 < nsweeps
+    # the last sweep didn't donate the spins of the samples before
+    assert not samples1.spins.is_deleted()
 
 
 def test_free_steps_sample_target_distribution():

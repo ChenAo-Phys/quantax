@@ -35,10 +35,8 @@ class Samples:
         `~quantax.sampler.Sampler.sweep`.
 
     prob:
-        The probability :math:`q_s` from which the samples are drawn, up to a
-        normalization constant. It is the probability actually used by the sampler,
-        e.g. :math:`|\psi(s)|^n` with the reweight factor n and :math:`\psi`
-        evaluated by the sampling forward pass.
+        The probability :math:`q_s` from which the samples are actually drawn, up to a
+        normalization constant, e.g. :math:`|\psi(s)|^n` with the reweight factor n.
         ``None`` defaults to :math:`q_s = |\psi(s)|^2`.
 
     state_internal:
