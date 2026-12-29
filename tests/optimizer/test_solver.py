@@ -39,6 +39,7 @@ from quantax.optimizer.solver import (
 from quantax.utils import array as array_module, to_distributed_array
 
 from _dtype import use_dtype
+from _jaxlib import needs_new_jaxlib_memory
 
 
 def _problem(n, m, dtype, seed=0):
@@ -468,8 +469,8 @@ EIG_SHAPES = [(12, 50), (50, 13)]
 @pytest.mark.parametrize(
     "make,wide",
     [
-        (minnorm_shift_eig, True),
-        (minnorm_pinv_eig, True),
+        pytest.param(minnorm_shift_eig, True, marks=needs_new_jaxlib_memory),
+        pytest.param(minnorm_pinv_eig, True, marks=needs_new_jaxlib_memory),
         (lstsq_shift_eig, False),
         (lstsq_pinv_eig, False),
     ],

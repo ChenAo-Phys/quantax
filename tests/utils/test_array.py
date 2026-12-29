@@ -31,6 +31,8 @@ from quantax.utils.array import (
     _pair_rounds,
 )
 
+from _jaxlib import needs_new_jaxlib_memory
+
 NDEV = jax.device_count()
 
 
@@ -121,6 +123,7 @@ def test_exchange_permutes_the_rows_of_the_alltoall(rows, dtype):
     assert out.sharding.is_equivalent_to(sharding, 2)
 
 
+@needs_new_jaxlib_memory
 @pytest.mark.skipif(NDEV % 2, reason="the exchange pairs the devices")
 def test_exchange_needs_less_memory_than_the_alltoall():
     # On a device holding J of the matrix, the exchange works in the donated buffer,
