@@ -18,7 +18,8 @@
 # override them via environment variables). RUN_CMD is the launcher prepended
 # to the python script:
 #   - single process (option 1 in SKILL.md):    python -u           (default)
-#   - one process per GPU/node (options 2, 3):  srun --cpu-bind=none python -u
+#   - one process per GPU (option 2):            srun --distribution=block:block --cpu-bind=sockets python -u
+#   - one process per node (option 3):           srun --cpu-bind=none python -u
 #     (srun inside an allocation reuses that allocation; the process layout is
 #     the one the allocation was created with.)
 #
@@ -93,10 +94,10 @@ source "$PYTHON_ENV/bin/activate"
 # Same environment as the slurm templates beside this script
 export JAX_COMPILATION_CACHE_DIR=${SCRATCH:-$HOME}/jax_cache
 export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=10
-# shard_autotuning fails on some JAX versions; the fusion/Triton-gemm
-# autotuners OOM on near-GPU-sized arrays; a stuck NCCL rendezvous aborts after
-# 10 min. See the slurm templates (also for compile-time autotuning OOMs).
-export XLA_FLAGS="--xla_gpu_shard_autotuning=false --xla_gpu_experimental_enable_fusion_autotuner=false --xla_gpu_enable_triton_gemm=false --xla_gpu_nccl_termination_timeout_seconds=600"
+# The fusion autotuner OOMs on near-GPU-sized arrays; a stuck NCCL rendezvous
+# aborts after 10 min. See the slurm templates (also for the flags to avoid and for
+# compile-time autotuning OOMs).
+export XLA_FLAGS="--xla_gpu_experimental_enable_fusion_autotuner=false --xla_gpu_nccl_termination_timeout_seconds=600"
 cd "$JOB_FOLDER"
 nohup $RUN_CMD "$PY_NAME" > "gpu-out.$TS" 2> "gpu-err.$TS" </dev/null &
 PID=$!
