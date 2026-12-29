@@ -29,7 +29,8 @@ def _get_scale(
         return (jnp.std(out) - target_std) ** 2
 
     test_arr = jnp.arange(0.01, 1, 0.01)
-    losses = jax.vmap(output_std_eq)(test_arr)
+    # one by one, as a batch of all scales holds as many copies of x
+    losses = jax.lax.map(output_std_eq, test_arr)
     arg = jnp.nanargmin(losses)
     return jnp.asarray(test_arr[arg], dtype=dtype)
 
