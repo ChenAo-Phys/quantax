@@ -741,7 +741,8 @@ class auto_shift_eig(Solver):
             and is slower for smaller ones.
 
             It requires ``jaxmg>=1.5.0``, one process per GPU, and about 5 GB on every
-            GPU that JAX doesn't preallocate, see the HPC usage in the sharp bits.
+            GPU outside the memory pool of JAX, e.g. by setting the environment variable
+            ``XLA_PYTHON_CLIENT_MEM_FRACTION=0.8``.
         """
         super().__init__(dtype)
         self.minnorm_solver = minnorm_shift_eig(
@@ -1032,7 +1033,8 @@ class auto_pinv_eig(Solver):
             cuSOLVER 12.4.
 
             It requires ``jaxmg>=1.5.0``, one process per GPU, and about 5 GB on every
-            GPU that JAX doesn't preallocate, see the HPC usage in the sharp bits.
+            GPU outside the memory pool of JAX, e.g. by setting the environment variable
+            ``XLA_PYTHON_CLIENT_MEM_FRACTION=0.8``.
         """
         super().__init__(dtype)
         self.minnorm_solver = minnorm_pinv_eig(
