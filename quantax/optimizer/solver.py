@@ -427,7 +427,7 @@ def _jaxmg_setup() -> None:
     current job and load its backend.
     """
     try:
-        import jaxmg
+        import jaxmg  # pyright: ignore[reportMissingImports]
     except ImportError as e:
         raise ImportError(
             "`use_jaxmg=True` requires `jaxmg>=1.5.0`, see "
@@ -453,7 +453,9 @@ def _jaxmg_setup() -> None:
     # Load it here instead, and keep the current global setting.
     x64 = jax.enable_x64.get_global()
     try:
-        from jaxmg._setup import ensure_init_jaxmg_backend
+        from jaxmg._setup import (  # pyright: ignore[reportMissingImports]
+            ensure_init_jaxmg_backend,
+        )
 
         ensure_init_jaxmg_backend()
     except ImportError:
@@ -519,7 +521,7 @@ def _jaxmg_solve(M: jax.Array, b: jax.Array) -> jax.Array:
     The solution of M x = b for a Hermitian positive-definite M, computed by the
     Cholesky solver of jaxmg distributed over all devices.
     """
-    import jaxmg
+    import jaxmg  # pyright: ignore[reportMissingImports]
 
     n = M.shape[0]
     nrows, ncols, n_pad, tile = _jaxmg_grid(n, jax.device_count(), _JAXMG_TILE_POTRS)
@@ -540,7 +542,7 @@ def _jaxmg_eigh(M: jax.Array) -> tuple[jax.Array, jax.Array]:
     The eigenvalues in ascending order and the eigenvectors of a Hermitian M,
     computed by the eigensolver of jaxmg distributed over all devices.
     """
-    import jaxmg
+    import jaxmg  # pyright: ignore[reportMissingImports]
 
     n = M.shape[0]
     nrows, ncols, n_pad, tile = _jaxmg_grid(
