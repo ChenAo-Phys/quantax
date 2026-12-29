@@ -122,7 +122,7 @@ class Triangular(Lattice):
 class TriangularB(Lattice):
     r"""
     2D triangular lattice type B.
-    The total number of particles is given by :math:`N = 3 \times \mathrm{L} ^ 2`.
+    The total number of sites is given by :math:`N = 3 \times \mathrm{L} ^ 2`.
 
     .. image:: /images/triangularB.png
         :width: 100%

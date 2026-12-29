@@ -272,10 +272,22 @@ def test_plot_hides_boundary_bonds():
     assert len(axes.lines) == 25
     # one index label per site, one color per sublattice
     assert len(axes.texts) == lattice.Nsites
-    colors = axes.collections[0].get_facecolors()
+    colors = np.asarray(axes.collections[0].get_facecolor())
     assert np.all(colors[:9] == colors[0]) and np.all(colors[9:] == colors[9])
     assert not np.array_equal(colors[0], colors[9])
-    plt.close(fig)
+    # 0 hides all bonds
+    assert len(lattice.plot(neighbor_bonds=0).axes[0].lines) == 0
+    plt.close("all")
+
+
+def test_plot_3d():
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    (axes,) = Lattice([2, 2, 2], np.eye(3), boundary=0).plot().axes
+    assert len(axes.lines) == 12  # the edges of a cube
+    plt.close("all")
 
 
 # --- error handling ---

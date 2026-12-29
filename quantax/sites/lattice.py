@@ -82,14 +82,12 @@ class Lattice(Sites):
             its name as a string (e.g. ``"spinful_fermion"``).
 
         :param Nparticles:
-            The number of particles in the system.
-            If unspecified, the particle number is non-conserved, except spin systems
-            which default to ``Nsites`` (i.e. no magnetization conservation, since the
-            total spin count is always ``Nsites``).
-            If specified, use an int for the total particle number, or a tuple
-            ``(n_up, n_dn)`` for the number of spin-up and spin-down particles. For spin
-            systems the total is always ``Nsites``, so a magnetization sector must be
-            fixed with a tuple ``(n_up, n_dn)`` summing to ``Nsites`` rather than an int.
+            The number of particles in the system, an int for the total particle number
+            or a tuple ``(n_up, n_dn)`` for the numbers of spin-up and spin-down
+            particles. If unspecified, the particle number is not conserved.
+            For spin systems, the total is always ``Nsites``, which is the default and
+            means no magnetization conservation. A magnetization sector must be fixed
+            with a tuple ``(n_up, n_dn)`` summing to ``Nsites``.
 
         :param double_occ:
             Whether double occupancy is allowed. Default to True for spinful fermions and
@@ -171,7 +169,8 @@ class Lattice(Sites):
 
     def _slice_diff(self, index: int, diff: NDArray) -> NDArray:
         """
-        Slice the diff array with dimension [x1, y1, z1, x2, y2, z2, c1, c2]
+        Row ``index`` of a site-pair matrix, from ``diff`` with dimension
+        [x, y, z, c1, c2] of the displacements and the site indices in the unit cells.
         """
         xyz = self.xyz_from_index[index]
         dist_sliced = diff[..., xyz[0]]
@@ -185,11 +184,8 @@ class Lattice(Sites):
 
     def _get_dist_sign(self) -> tuple[NDArray, NDArray]:
         """
-        Computes the distance between sites. The boundary condition is considered
-        and only the distance through the shortest path will be obtained. The sign is
-        the product of the boundary conditions of all crossings along this path. With
-        several shortest paths, it is the sign of the sum of these products, which is 0
-        if they cancel.
+        Computes the distance between sites through the shortest path with the boundary
+        condition, and the `~quantax.sites.Sites.sign` of this path.
         """
         # displacement vector without offsets
         displacement = self.xyz_from_index[: self.ncells, 1:]
@@ -256,10 +252,9 @@ class Lattice(Sites):
     def to_neighbor_repr(self, x: NDArray | jax.Array) -> NDArray | jax.Array:
         """
         Rearrange per-site features so that sites adjacent in the array are also
-        neighbors on the lattice. For a generic lattice the two orderings already
-        coincide, so this is the identity; lattices whose default site ordering does
-        not match adjacency (e.g. `TriangularB`) override it.
-        The output array type matches the input (NumPy in, NumPy out; JAX in, JAX out).
+        neighbors on the lattice. This is the identity unless the default site ordering
+        does not match adjacency, e.g. in `TriangularB`.
+        The output array type (NumPy or JAX) matches the input.
         """
         return x
 
@@ -271,8 +266,8 @@ class Lattice(Sites):
     def to_original_repr(self, x: NDArray | jax.Array) -> NDArray | jax.Array:
         """
         Inverse of `to_neighbor_repr`, mapping the neighbor representation back to the
-        original site ordering. Identity for a generic lattice.
-        The output array type matches the input (NumPy in, NumPy out; JAX in, JAX out).
+        original site ordering.
+        The output array type (NumPy or JAX) matches the input.
         """
         return x
 
