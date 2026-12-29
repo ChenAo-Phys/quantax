@@ -15,6 +15,14 @@ import os
 
 CACHE_DIR = "<shared path>/jax_cache"  # same as precompile.py
 
+# The XLA flag that precompile.py needs to compile convolutions without a device.
+# It is hashed into the cache key, and changes nothing else in a run with devices.
+# It must be set before importing jax.
+os.environ["XLA_FLAGS"] = (
+    os.environ.get("XLA_FLAGS", "")
+    + " --xla_gpu_cudnn_deviceless_compilation_mode=CUDNN_DEVICELESS_COMPILATION_AUTO"
+)
+
 import jax
 
 # Skip JAX's CPU (gloo) collectives, unused by GPU runs: their per-rank hostname
@@ -51,9 +59,11 @@ def use_portable_compilation_cache() -> None:
     """
 
     def _hash_accelerator_config(hash_obj, accelerators) -> None:
-        kinds = sorted({str(d.device_kind) for d in accelerators.flat})
+        # a numpy array of devices up to jax 0.12.1, a DeviceList since 0.12.2
+        devices = list(getattr(accelerators, "flat", accelerators))
+        kinds = sorted({str(d.device_kind) for d in devices})
         _cache_key._hash_string(hash_obj, ",".join(kinds))
-        hash_obj.update(int(accelerators.size).to_bytes(8, byteorder="big"))
+        hash_obj.update(len(devices).to_bytes(8, byteorder="big"))
 
     _cache_key._hash_accelerator_config = _hash_accelerator_config
 
@@ -66,7 +76,7 @@ if jax.process_index() == 0:
     mesh_shape = dict(qtx.utils.make_mesh().shape)
     print(f"Mesh {mesh_shape}, device kind: {jax.devices()[0].device_kind}", flush=True)
 
-PRECOMPILED = ("jit__sweep_variational", "jit_batch_forward", "jit_chunked_f")
+PRECOMPILED = ("jit__sweep_variational", "jit_batch_forward", "jit_jacobian_fn")
 
 
 class CacheReport(logging.Handler):

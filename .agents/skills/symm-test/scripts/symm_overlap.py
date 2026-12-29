@@ -49,8 +49,8 @@ def get_overlap(state, samples, symm):
         # signs: U_g' U_g multiplies every occupied mode by a sign, e.g.
         # T^L = (-1)^N for an anti-periodic boundary. This sign turns the estimator
         # of U_g' into the one of U_g^-1.
-        closing = perm_sign[jnp.asarray(inv_idx)] * jnp.take_along_axis(
-            perm_sign, perm.astype(jnp.int32), axis=1
+        closing = perm_sign * jnp.take_along_axis(
+            perm_sign[jnp.asarray(inv_idx)], perm.astype(jnp.int32), axis=1
         )  # (ngroup, Nmodes)
     else:
         sign_symm = jnp.ones((nsamples, ngroup))

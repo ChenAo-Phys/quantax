@@ -27,6 +27,16 @@ CACHE_DIR = "<shared path>/jax_cache"
 TARGET_PROCESSES = 8
 TARGET_DEVICES_PER_PROCESS = 4
 
+# Since jaxlib 0.12.2, XLA compiles convolutions as cuDNN fusions and builds their
+# cuDNN graphs at compile time. For a target with another device count than this
+# job, the compilation has no device and needs the deviceless mode of cuDNN. The
+# flag is hashed into the cache key, so target.py appends the same one. It must be
+# set before importing jax.
+os.environ["XLA_FLAGS"] = (
+    os.environ.get("XLA_FLAGS", "")
+    + " --xla_gpu_cudnn_deviceless_compilation_mode=CUDNN_DEVICELESS_COMPILATION_AUTO"
+)
+
 import jax
 
 # The cache must be configured before the first compilation, i.e. before
@@ -45,6 +55,7 @@ from jax.sharding import NamedSharding, Mesh, AxisType
 from jax._src import cache_key as _cache_key  # jax internals of the cache key
 import quantax as qtx
 from quantax.utils import get_distributed_P, to_distributed_array
+from quantax.utils.function import _AsyncJit
 
 
 def use_portable_compilation_cache() -> None:
@@ -59,9 +70,11 @@ def use_portable_compilation_cache() -> None:
     """
 
     def _hash_accelerator_config(hash_obj, accelerators) -> None:
-        kinds = sorted({str(d.device_kind) for d in accelerators.flat})
+        # a numpy array of devices up to jax 0.12.1, a DeviceList since 0.12.2
+        devices = list(getattr(accelerators, "flat", accelerators))
+        kinds = sorted({str(d.device_kind) for d in devices})
         _cache_key._hash_string(hash_obj, ",".join(kinds))
-        hash_obj.update(int(accelerators.size).to_bytes(8, byteorder="big"))
+        hash_obj.update(len(devices).to_bytes(8, byteorder="big"))
 
     _cache_key._hash_accelerator_config = _hash_accelerator_config
 
@@ -93,8 +106,11 @@ def make_precompile_mesh(num_processes: int, local_device_count: int) -> Mesh:
 
     _cache_key._hash_platform = _hash_platform
 
+    # partitions x hosts x devices, with every process in a partition of its own. The
+    # devices of a partition are taken as connected by NVLink, for which XLA chooses
+    # all-reduce kernels that fail between nodes at runtime (seen on GH200 nodes).
     topology = topologies.get_topology_desc(
-        platform="cuda", topology=f"1x{num_processes}x{local_device_count}"
+        platform="cuda", topology=f"{num_processes}x1x{local_device_count}"
     )
     devices = np.array(topology.devices).reshape(num_processes, local_device_count)
     return Mesh(
@@ -109,6 +125,9 @@ mesh = make_precompile_mesh(TARGET_PROCESSES, TARGET_DEVICES_PER_PROCESS)
 # Must be identical to the target run.
 NSAMPLES = 4096  # global number of samples of the target run
 MAX_PARALLEL = (4096, 64, 4096)  # (forward, backward, ref) chunk per device
+# type of the solver of the optimizer in the target run, i.e. its `solver_type`: auto
+# for the default `auto_shift_eig`
+SOLVER_TYPE = qtx.optimizer.SOLVER_TYPE.auto
 
 qtx.sites.Square(8, Nparticles=(32, 32))
 symm = qtx.symmetry.Rotation(np.pi / 2) @ qtx.symmetry.Flip()
@@ -129,14 +148,15 @@ def make_sampler(state, nsamples):
 
 def aot_compile(jit_fn, args, shardings):
     """
-    Lower and compile an equinox ``filter_jit`` wrapper for the target mesh.
+    Lower and compile a jitted function for the target mesh, which is an equinox
+    ``filter_jit`` wrapper or the `_AsyncJit` of quantax/utils/function.py.
 
     ``args`` are example arguments with the global shapes of the target run, and
     ``shardings`` gives, per argument, the target sharding of all its array leaves
     (None for unspecified, e.g. numpy scalars). The array leaves are replaced by
-    `jax.ShapeDtypeStruct` templates after equinox splits the arguments, because
-    ``filter_jit(...).lower`` treats ShapeDtypeStruct as a static leaf. Mirrors
-    `_call` of equinox/_jit.py.
+    `jax.ShapeDtypeStruct` templates. For ``filter_jit`` this is done after equinox
+    splits the arguments, because its ``lower`` treats ShapeDtypeStruct as a static
+    leaf. Mirrors `_call` of equinox/_jit.py.
     """
     target = {}
     for arg, sharding in zip(args, shardings):
@@ -147,6 +167,10 @@ def aot_compile(jit_fn, args, shardings):
         if eqx.is_array(x):
             return jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=target[id(x)])
         return x
+
+    if isinstance(jit_fn, _AsyncJit):
+        jit_fn.lower(*jax.tree.map(to_struct, args)).compile()
+        return
 
     info = (
         jit_fn._signature,
@@ -177,13 +201,28 @@ rows = lambda n: np.repeat(s0, n, axis=0)
 
 # Same number of chains per device as the target run. The sampler sweeps them in
 # chunks of `forward_chunk` (`ref_chunk` for local updates) per device if there
-# are more chains than that.
+# are more chains than that, with a shorter last chunk if the chunk doesn't divide
+# them, for which the sweep is compiled once more.
 sampler = make_sampler(state, ns_dev * ndev)
 # MixSampler: nsamples is the sum of the components'
 assert sampler.nsamples == ns_dev * ndev, "make_sampler must give ns_dev * ndev chains"
 chunk = state.ref_chunk if sampler.use_ref else state.forward_chunk
-sweep_dev = ns_dev if chunk is None else min(ns_dev, chunk)
-sweep_batch = sweep_dev * mesh.size  # global batch of one sweep call in the target
+if chunk is None or chunk >= ns_dev:
+    sweep_devs = [ns_dev]  # chains per device of the sweep calls in the target
+elif ns_dev % chunk == 0:
+    sweep_devs = [chunk]
+else:
+    sweep_devs = [chunk, ns_dev % chunk]
+
+# The zero columns that `StochasticQNGD.get_Obar` appends to the Jacobian in the target
+# run, up to a multiple of its device count: for a solver of type minnorm, and for one
+# of type auto if the Jacobian has fewer rows than columns
+VS_TYPE = qtx.state.VS_TYPE
+nrows = NSAMPLES * (1 if state.vs_type == VS_TYPE.real_or_holomorphic else 2)
+ncols = state.nparams * (2 if state.vs_type == VS_TYPE.non_holomorphic else 1)
+is_minnorm = SOLVER_TYPE == qtx.optimizer.SOLVER_TYPE.minnorm
+is_auto = SOLVER_TYPE == qtx.optimizer.SOLVER_TYPE.auto
+pad_nparams = -ncols % mesh.size if is_minnorm or (is_auto and nrows < ncols) else 0
 
 # 1. Warm-up on the real devices with the per-device batches of the target run.
 # cuDNN/GEMM autotuning can't profile on compile-only devices, and an executable
@@ -193,7 +232,8 @@ sweep_batch = sweep_dev * mesh.size  # global batch of one sweep call in the tar
 # and reused by the ahead-of-time compiles below.
 if state.forward_chunk is not None:
     state(rows(state.forward_chunk * ndev))
-state.jacobian(to_distributed_array(jnp.asarray(rows(ns_dev * ndev))))
+s = to_distributed_array(jnp.asarray(rows(ns_dev * ndev)))
+state.jacobian(s, pad_nparams=pad_nparams)
 sampler.sweep(1)
 
 # 2. Rebind the jitted functions of the state to the target mesh, so that the
@@ -208,43 +248,33 @@ jax.clear_caches()
 
 # 3. Ahead-of-time compile for the target mesh.
 replicated = NamedSharding(mesh, jax.P())
-canonical = NamedSharding(mesh, get_distributed_P())
 # The cache key contains the sharding of the arguments as spelled by its spec.
-# Arrays put by `to_distributed_array` carry the canonical spec
-# P(("process", "device")), while outputs of jitted functions (e.g. the spins of
-# a sweep) drop the mesh axes of size 1. Compile both spellings if they differ.
-dropped = jax.P(tuple(a for a in mesh.axis_names if mesh.shape[a] > 1))
-distributed = [canonical]
-if dropped != get_distributed_P():
-    distributed.append(NamedSharding(mesh, dropped))
+# `get_distributed_P` leaves out the mesh axes of size 1, as JAX does for the
+# outputs of jitted functions (e.g. the spins of a sweep), so that the arrays put
+# by `to_distributed_array` and these outputs are spelled alike.
+distributed = NamedSharding(mesh, get_distributed_P(mesh=mesh))
 
 model = state.model
 key = qtx.get_subkeys()
 nsweeps = np.asarray(1, dtype=np.int32)  # traced, any value
 
-# local energy forward, its input is always resharded to the canonical spec
+# local energy forward
 if state.forward_chunk is not None:
     s = rows(state.forward_chunk * mesh.size)
-    aot_compile(state._batch_forward, (model, s), (replicated, canonical))
+    aot_compile(state._batch_forward, (model, s), (replicated, distributed))
 
-for i, dist in enumerate(distributed):
-    if i > 0:
-        # The in-memory lowering cache treats both spellings as the same sharding
-        # and would reuse the executables of the first one without writing new
-        # entries, so it's cleared to lower the second spelling from scratch.
-        jax.clear_caches()
-
-    # Metropolis sweep, called by `sampler.sweep()`
-    s = rows(sweep_batch)
+# Metropolis sweep, called by `sampler.sweep()`
+for sweep_dev in sweep_devs:
+    s = rows(sweep_dev * mesh.size)
     args = (sampler, key, nsweeps, s, model)
-    shardings = (None, replicated, None, dist, replicated)
+    shardings = (None, replicated, None, distributed, replicated)
     aot_compile(type(sampler)._sweep_variational, args, shardings)
 
-    # Jacobian of all samples, called by `StochasticQNGD.get_Obar` (SR, AdamSR, ...)
-    s = rows(NSAMPLES)
-    aot_compile(state._grad_vmap, (model, s), (replicated, dist))
+# Jacobian of all samples, called by `StochasticQNGD.get_Obar` (SR, AdamSR, ...)
+s = rows(NSAMPLES)
+aot_compile(state._grad_vmap, (model, s, pad_nparams), (replicated, distributed, None))
 
-PRECOMPILED = ("jit__sweep_variational", "jit_batch_forward", "jit_chunked_f")
+PRECOMPILED = ("jit__sweep_variational", "jit_batch_forward", "jit_jacobian_fn")
 new = sorted(n for n in cache_entries() - entries_before if n.startswith(PRECOMPILED))
 # compare with the mesh and device kind printed by target.py
 kind = mesh.devices.flat[0].device_kind
