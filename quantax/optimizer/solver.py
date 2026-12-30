@@ -402,6 +402,12 @@ class lsmr(Solver):
         return x.astype(input_dtype)
 
 
+# The entries of the stored blocks of `_block_golub_kahan` on a device from which only the
+# filled ones are read. Choosing how many to read costs a GPU as much as reading 8 to 30
+# million entries.
+_MIN_SKIP_SIZE = 2**25
+
+
 def _block_golub_kahan(
     A: jax.Array,
     b: jax.Array,
@@ -448,9 +454,23 @@ def _block_golub_kahan(
 
         return shmap(fn, (0, 0), 0)(A, U)
 
-    def orthonormalize(X, basis):
-        # the QR decomposition of the part of X orthogonal to the columns of `basis`
-        X -= matmul(basis, matmul(basis, X, adjoint=True))
+    def orthonormalize(X, basis, k):
+        # the QR decomposition of the part of X orthogonal to the first k blocks of `basis`
+        def project(X, start, blocks):
+            B = jax.lax.dynamic_slice_in_dim(basis, start, blocks * s, axis=1)
+            return X - matmul(B, matmul(B, X, adjoint=True))
+
+        # The other blocks are still zero, so a large basis is only read up to the next
+        # eighth of `maxiter`. A small one is read faster as a whole.
+        sizes = [maxiter]
+        if basis.size >= _MIN_SKIP_SIZE * ndevices:
+            sizes = sorted({-(-maxiter * i // 8) for i in range(1, 9)})
+        branches = [partial(project, blocks=blocks) for blocks in sizes]
+        # A product of real matrices on a GPU reads a slice in place if its start is not
+        # known when it is compiled, and a copy of it otherwise. A product of complex
+        # ones always reads a copy, which takes less time than the blocks skipped.
+        start = jax.lax.optimization_barrier(jnp.zeros((), jnp.int32))
+        X = jax.lax.switch(jnp.sum(jnp.asarray(sizes) < k), branches, X, start)
         Q, R = cholesky_qr(X, shift_qr)
         return Q, R.astype(dtype_double)
 
@@ -472,9 +492,9 @@ def _block_golub_kahan(
     # all the blocks U_k and V_k as columns, distributed over the rows
     Us = to_distributed_array(jnp.zeros((n, maxiter * s), dtype))
     U, R = cholesky_qr(U)
-    V = adjoint_product(U)
+    V, L = cholesky_qr(adjoint_product(U), shift_qr)
+    L = L.astype(dtype_double)
     Vs = to_distributed_array(jnp.zeros((V.shape[0], maxiter * s), dtype))
-    V, L = orthonormalize(V, Vs)
 
     # c, non-zero in the first block only, and the objective |A x - b|^2 + shift |x|^2
     phibar = w = norm_b * (L @ R[:, 0])
@@ -503,9 +523,9 @@ def _block_golub_kahan(
         # the solution can be wrong while the residual of T y = c is small. The large
         # component along the last block is subtracted first, for its rounding errors.
         U_new = product(V) - matmul(U, L.conj().T.astype(dtype))
-        U, R = orthonormalize(U_new, Us)
+        U, R = orthonormalize(U_new, Us, k + 1)
         V_new = adjoint_product(U) - matmul(V, R.conj().T.astype(dtype))
-        V, L_new = orthonormalize(V_new, Vs)
+        V, L_new = orthonormalize(V_new, Vs, k + 1)
 
         # the column of T, transformed like the last two ones
         diag = L @ L.conj().T + R.conj().T @ R + shift * jnp.identity(s)

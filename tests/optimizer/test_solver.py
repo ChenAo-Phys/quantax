@@ -583,6 +583,45 @@ def test_block_solvers_distribute_the_parameter_space():
     assert max(map(int, sizes)) < m
 
 
+@pytest.mark.parametrize(
+    "min_gradient,dtype", [(True, jnp.float32), (False, jnp.complex64)]
+)
+def test_block_solvers_skip_the_unfilled_blocks(min_gradient, dtype, monkeypatch):
+    # From a size per device on, the stored blocks are projected out only up to the
+    # filled ones, read up to the next eighth of maxiter. Neither the solution nor the
+    # number of iterations depends on it, for a solve that stops early or takes all the
+    # iterations, and on several devices, where the blocks stay distributed.
+    n, m, s, maxiter = 96 + (-96) % jax.device_count(), 301, 8, 8
+    A, b = _spread_problem(n, m, dtype, cond=1e3)
+    A, b = to_distributed_array(A), to_distributed_array(b)
+    trace = jnp.sum(jnp.abs(A) ** 2)
+    eps = 1e-5 * trace / np.sqrt(n)
+    rtols = 0.0, 10.0, 30.0
+    # for both stored bases, only the larger one of the parameters, and none
+    min_sizes = 0, n * maxiter * s // jax.device_count() + 1, 2**62
+    results = []
+    for skipped, min_size in zip((2, 1, 0), min_sizes):
+        monkeypatch.setattr(solver_module, "_MIN_SKIP_SIZE", min_size)
+        # a new function, which is traced with this size
+        solve = lambda *args: _block_golub_kahan(*args, 0.0, s, maxiter, min_gradient)
+        with jax.enable_x64(True):
+            compiled = jax.jit(solve).lower(A, b, trace, eps, 0.0).compile()
+            results.append([compiled(A, b, trace, eps, rtol) for rtol in rtols])
+        hlo = compiled.as_text()
+        # one choice among the eighths per skipped basis
+        branches = re.findall(r" conditional\(.*branch_computations=\{(.*?)\}", hlo)
+        assert len(branches) == skipped
+        assert all(len(regions.split(",")) == 8 for regions in branches)
+        gathered = re.findall(r"= \w+\[\d+,(\d+)\]\S* all-gather(?:-start)?\(", hlo)
+        assert all(int(columns) <= s for columns in gathered)
+    for result in results[:2]:
+        for (x, k), (x_ref, k_ref) in zip(result, results[2]):
+            assert int(k) == int(k_ref)
+            assert _rel_err(x, x_ref) < 1e-3
+    # the tolerances stop after different numbers of blocks
+    assert int(results[0][0][1]) == maxiter and 0 < int(results[0][-1][1]) < maxiter
+
+
 @pytest.mark.parametrize("make", [lsmr, lsqr, block_lsqr])
 def test_iterative_solvers_follow_the_precision_of_A(make, x64):
     # b can be in a higher precision than A, e.g. the Ebar of `Supervised` with x64
