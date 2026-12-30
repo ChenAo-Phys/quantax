@@ -611,28 +611,30 @@ class _SpinfulRefStub(_RefStub):
 
 
 def test_chunk_and_ref_falls_back_without_update_modes():
-    # Pins the internal contract of _chunk_and_ref, which returns
-    # (forward_chunk, ref_chunk, use_ref per group, any use_ref), so this test must
-    # be updated together with that helper.
+    # Pins the internal contract of _chunk_and_ref, which gets the update modes of
+    # the groups and returns (forward_chunk, ref_chunk, use_ref per group, any
+    # use_ref), so this test must be updated together with that helper.
     Chain(4, boundary=1)
     state = _RefStub(4, 2)
-    s_conn, H_conn = jnp.zeros((4, 1, 4)), jnp.zeros((4, 1))
-    ref = ({"nflips": 2}, s_conn, H_conn)
-    no_mode = ({}, s_conn, H_conn)
-    assert _chunk_and_ref(state, [ref]) == (4, 2, [True], True)
+    ref, no_mode = ("nflips",), ()
+    assert _chunk_and_ref(state, (ref,)) == (4, 2, [True], True)
     # equal chunks are the default of Variational(max_parallel=int)
-    assert _chunk_and_ref(_RefStub(2, 2), [ref]) == (2, 2, [True], True)
+    assert _chunk_and_ref(_RefStub(2, 2), (ref,)) == (2, 2, [True], True)
     # a group without the update mode required by the model is evaluated by the
     # direct forward pass
     with pytest.warns(UserWarning, match="Fall back to direct forward pass"):
-        assert _chunk_and_ref(state, [ref, no_mode]) == (4, 2, [True, False], True)
+        assert _chunk_and_ref(state, (ref, no_mode)) == (4, 2, [True, False], True)
+    # the same state and groups are only warned once
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _chunk_and_ref(state, (ref, no_mode)) == (4, 2, [True, False], True)
     # the samples are chunked by forward_chunk if no group uses the ref forward
     with pytest.warns(UserWarning, match="Fall back to direct forward pass"):
-        assert _chunk_and_ref(state, [no_mode]) == (4, 4, [False], False)
-    assert _chunk_and_ref(_DirectStub(4, 2), [ref]) == (4, 4, [False], False)
+        assert _chunk_and_ref(state, (no_mode,)) == (4, 4, [False], False)
+    assert _chunk_and_ref(_DirectStub(4, 2), (ref,)) == (4, 4, [False], False)
 
     with pytest.raises(ValueError, match="forward_chunk < ref_chunk"):
-        _chunk_and_ref(_RefStub(2, 4), [ref])
+        _chunk_and_ref(_RefStub(2, 4), (ref,))
 
 
 def test_oloc_groups_by_spin_resolved_update_modes():
