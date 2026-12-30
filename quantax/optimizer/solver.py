@@ -584,7 +584,7 @@ class block_lsqr(Solver):
         rtol: float = 0.1,
         atol: float = 0.0,
         block_size: int = 32,
-        maxiter: int = 40,
+        maxiter: int = 80,
         dtype: DTypeLike | None = None,
     ):
         r"""
@@ -615,7 +615,7 @@ class block_lsqr(Solver):
             32.
 
         :param maxiter:
-            The maximum number of iterations, default to 40. As many blocks of vectors of
+            The maximum number of iterations, default to 80. As many blocks of vectors of
             the sizes of b and x are stored, distributed over the devices.
 
         :param dtype:
@@ -679,7 +679,7 @@ class block_lsmr(block_lsqr):
         rtol: float = 0.05,
         atol: float = 0.0,
         block_size: int = 32,
-        maxiter: int = 40,
+        maxiter: int = 80,
         dtype: DTypeLike | None = None,
     ):
         """
