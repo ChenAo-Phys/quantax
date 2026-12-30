@@ -73,6 +73,8 @@ Iterative solvers
 
     lsqr
     lsmr
+    block_lsqr
+    block_lsmr
 
 Non-iterative solvers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

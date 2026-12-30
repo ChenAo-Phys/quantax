@@ -14,8 +14,6 @@ from .array import (
     local_to_replicated,
     to_replicated_numpy,
     to_columns,
-    gram,
-    matmul,
     array_extend,
     array_set,
 )
@@ -29,4 +27,5 @@ from .tree import (
 )
 from .big_array import LogArray, PsiArray, where, isnan, isinf, isfinite
 from .function import shmap, chunk_map, jit_chunk_vmap
+from .linalg import gram, matmul, cholesky_qr
 from .basis import ints_to_array, array_to_ints, neel, stripe, Sqz_factor, rand_states

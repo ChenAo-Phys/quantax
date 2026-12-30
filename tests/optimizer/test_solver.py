@@ -18,6 +18,8 @@ from quantax.nn import Sequential
 from quantax.optimizer import (
     lsmr,
     lsqr,
+    block_lsqr,
+    block_lsmr,
     minnorm_shift_eig,
     lstsq_shift_eig,
     auto_shift_eig,
@@ -35,8 +37,9 @@ from quantax.optimizer.solver import (
     _jaxmg_grid,
     _pad_above_spectrum,
     _golub_kahan,
+    _block_golub_kahan,
 )
-from quantax.utils import array as array_module, to_distributed_array
+from quantax.utils import linalg as linalg_module, to_distributed_array
 
 from _dtype import use_dtype
 from _jaxlib import needs_new_jaxlib_memory
@@ -89,6 +92,14 @@ def _ref_shift_eig(A, b, rshift, ashift):
     if n < m:
         return A.conj().T @ np.linalg.solve(A @ A.conj().T + eps * np.eye(n), b)
     return np.linalg.solve(A.conj().T @ A + eps * np.eye(m), A.conj().T @ b)
+
+
+def _ref_minnorm(A, b, rshift):
+    """The solution of `_ref_shift_eig` for a wide A, from A A^†"""
+    A, b = _to64(A, b)
+    T = A @ A.conj().T
+    eps = rshift * np.trace(T).real / np.sqrt(len(T))
+    return A.conj().T @ np.linalg.solve(T + eps * np.eye(len(T)), b)
 
 
 def _ref_snr_sum(rho, tol_snr):
@@ -163,6 +174,8 @@ def _lsmr_stopping_ratio(A, b, x):
         (lambda: lsqr(), SOLVER_TYPE.iterative, None),
         (lambda: lsqr(dtype=jnp.float64), SOLVER_TYPE.iterative, jnp.float64),
         (lambda: lsmr(), SOLVER_TYPE.iterative, None),
+        (lambda: block_lsqr(), SOLVER_TYPE.iterative, None),
+        (lambda: block_lsmr(), SOLVER_TYPE.iterative, None),
         (lambda: minnorm_shift_eig(), SOLVER_TYPE.minnorm, None),
         (lambda: lstsq_shift_eig(), SOLVER_TYPE.lstsq, None),
         (lambda: auto_shift_eig(dtype=jnp.float32), SOLVER_TYPE.auto, jnp.float32),
@@ -205,19 +218,25 @@ def test_solver_subclass_defines_call():
     "dtype", [jnp.float32, jnp.float64, jnp.complex64, jnp.complex128]
 )
 def test_iterative_solvers_keep_input_dtype_under_x64(dtype, x64):
-    # By default LSQR and LSMR iterate in the input dtype, also in single precision
+    # By default the solvers iterate in the input dtype, also in single precision
     # under global x64, return it and leave x64 enabled. They converge to the exact
-    # solution within the precision of the dtype, for tall and wide A: LSQR to the
-    # solution of the shifted normal equations, which is the one of SR (tall) and of
-    # MinSR (wide), LSMR to the unshifted least-square (tall) and min-norm (wide)
-    # solutions.
+    # solution within the precision of the dtype, for tall and wide A: LSQR and the block
+    # solvers to the solution of the shifted normal equations, which is the one of SR
+    # (tall) and of MinSR (wide), LSMR to the unshifted least-square (tall) and min-norm
+    # (wide) solutions.
     single = jnp.finfo(dtype).bits == 32
     tol, rtol = (1e-5, 1e-6) if single else (1e-8, 1e-12)
     tall, wide = _problem(40, 10, dtype), _problem(10, 40, dtype)
     rshift, ashift = 1e-2, 1e-1
     solve_lsqr = lsqr(rshift=rshift, ashift=ashift, rtol=rtol, maxiter=2000)
     solve_lsmr = lsmr(rtol=rtol, maxiter=2000)
+    block_kwargs = dict(rshift=rshift, ashift=ashift, rtol=rtol, block_size=4)
     cases = [
+        (solver, problem, _ref_shift_eig(*problem, rshift, ashift))
+        for solver in (block_lsqr(**block_kwargs), block_lsmr(**block_kwargs))
+        for problem in (tall, wide)
+    ]
+    cases += [
         (solve_lsqr, tall, _ref_shift_eig(*tall, rshift, ashift)),
         (solve_lsqr, wide, _ref_shift_eig(*wide, rshift, ashift)),
         (solve_lsmr, tall, np.linalg.lstsq(*_to64(*tall))[0]),
@@ -411,6 +430,10 @@ def test_iterative_solvers_never_increase_the_residual(shape):
         lsqr(rshift=0.0, rtol=0.0),
         lsqr(rshift=1e-7, rtol=0.0),
         lsqr(rshift=1e-7),
+        block_lsqr(rshift=1e-7),
+        block_lsmr(rshift=1e-7),
+        block_lsqr(rshift=1e-7, rtol=0.0, block_size=5),
+        block_lsmr(rshift=1e-7, rtol=0.0, block_size=5),
     ],
 )
 def test_iterative_solvers_trivial_problems(solver):
@@ -427,15 +450,19 @@ def test_iterative_solvers_trivial_problems(solver):
         (unreachable, np.zeros(m)),
         ((jnp.eye(n, m), jnp.asarray(x)), np.pad(x, (0, m - n))),
     ]:
-        np.testing.assert_allclose(np.asarray(solver(M, y)), x_ref, rtol=1e-5)
+        np.testing.assert_allclose(
+            np.asarray(solver(M, y)), x_ref, rtol=1e-5, atol=1e-6
+        )
 
 
 @pytest.mark.parametrize("solver", [lsmr(rtol=1e-5), lsqr(rshift=1e-8, rtol=1e-2)])
-def test_iterative_solvers_with_many_columns(solver):
-    # More than 2^20 columns are multiplied with x in chunks, here with a shorter last
-    # one, and large entries on both sides of the boundary. The devices holding the rows
-    # of A don't reshard them.
-    n, m = 4 * jax.device_count(), 2**20 + 3
+def test_iterative_solvers_with_many_columns(solver, monkeypatch):
+    # If x is larger than the cache, A x is summed over chunks of 1024 columns here, the
+    # last two of which share columns, with large entries on both sides of the boundary.
+    # The devices holding the rows of A don't reshard them.
+    monkeypatch.setattr(linalg_module, "_VECTOR_BYTES", 2**12)
+    linalg_module.matmul.clear_cache()
+    n, m = 4 * jax.device_count(), 2**12 + 3
     A = np.random.default_rng(0).standard_normal((n, m), dtype=np.float32)
     A[:, -4:] *= 300
     b = np.arange(1.0, n + 1, dtype=np.float32)
@@ -447,7 +474,116 @@ def test_iterative_solvers_with_many_columns(solver):
     assert not re.search(r"\s(all-to-all|all-gather|collective-permute)", hlo)
 
 
-@pytest.mark.parametrize("make", [lsmr, lsqr])
+def _ref_block_krylov(A, b, eps, s, k):
+    """
+    The solutions of block_lsqr and block_lsmr after k iterations with blocks of s vectors
+    in exact arithmetic: the minimum of |A x - b|^2 + eps |x|^2, and of its gradient, over
+    the block Krylov space of A^† A and A^† [b, random vectors].
+    """
+    dtype = b.dtype
+    random = jax.random.normal(jax.random.key(0), (b.size, s - 1), dtype)
+    A, b = _to64(A, b)
+    S = A.conj().T @ A + eps * np.eye(A.shape[1])
+    V = np.zeros((A.shape[1], 0))
+    block = A.conj().T @ np.column_stack([b, np.asarray(random)])
+    for _ in range(k):
+        for _ in range(2):
+            block = np.linalg.qr(block - V @ (V.conj().T @ block))[0]
+        V = np.column_stack([V, block])
+        block = S @ block
+    c = A.conj().T @ b
+    x_lsqr = V @ np.linalg.solve(V.conj().T @ S @ V, V.conj().T @ c)
+    return x_lsqr, V @ np.linalg.lstsq(S @ V, c)[0]
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.complex64])
+@pytest.mark.parametrize("shape", [(96, 301), (301, 96)])
+def test_block_solvers_follow_exact_arithmetic(shape, dtype):
+    # In single precision, the block solvers reproduce the solutions of exact arithmetic
+    # on an ill-conditioned A within 1e-3. Without the orthogonalization of the
+    # parameter-space vectors, the error for the wide A is above ERR.
+    A, b = _spread_problem(*shape, dtype, cond=1e3)
+    rshift, s, k = 1e-5, 8, 7
+    eps = rshift * np.linalg.norm(A) ** 2 / np.sqrt(96)
+    refs = _ref_block_krylov(A, b, eps, s, k)
+    for make, x_ref in zip([block_lsqr, block_lsmr], refs):
+        x = make(rshift, rtol=0.0, block_size=s, maxiter=k)(A, b)
+        assert x.dtype == dtype
+        assert _rel_err(x, x_ref) < 1e-3
+
+
+def test_block_solvers_stop_at_the_tolerance():
+    # They stop at the first iteration whose gradient g is at most
+    # max(rtol sqrt(eps f), atol), with f the smallest value of the minimized function in
+    # the block Krylov space, which is the one of block_lsqr. The function then exceeds
+    # its minimum by at most rtol^2 f, or atol^2 / eps.
+    A, b = _spread_problem(96, 301, jnp.float32, cond=1e3)
+    eps, s = 1e-5 * np.linalg.norm(A) ** 2 / np.sqrt(96), 8
+    f_min = _lsqr_residuals(A, b, _ref_shift_eig(A, b, 0.0, eps), eps)[1]
+    g0, f0 = _lsqr_residuals(A, b, np.zeros(301), eps)
+    refs = [(np.zeros(301),) * 2]
+    refs += [_ref_block_krylov(A, b, eps, s, k) for k in range(1, 13)]
+    g_lsqr, f_lsqr = np.transpose([_lsqr_residuals(A, b, x, eps) for x, _ in refs])
+    g_lsmr, _ = np.transpose([_lsqr_residuals(A, b, x, eps) for _, x in refs])
+
+    solve = jax.jit(_block_golub_kahan, static_argnums=(6, 7, 8))
+    trace = jnp.sum(A**2)
+    stops = []
+    for rtol, atol in [(r, 0.0) for r in np.geomspace(0.03, 30, 11)] + [
+        (0.0, g0 / 1e3)
+    ]:
+        for min_gradient, g_ref in [(False, g_lsqr), (True, g_lsmr)]:
+            with jax.enable_x64(True):
+                args = A, b, trace, jnp.asarray(eps), rtol, atol
+                x, k = solve(*args, s, 50, min_gradient)
+            tol = np.maximum(rtol * np.sqrt(eps * f_lsqr), atol)
+            assert int(k) == np.argmax(g_ref <= tol)
+            g, f = _lsqr_residuals(A, b, x, eps)
+            assert g < 1.01 * tol[k] and f - f_min < 1.01 * tol[k] ** 2 / eps
+            stops.append(int(k))
+    # LSMR never stops later, and x = 0 is returned if it is within the tolerance
+    assert np.all(np.diff(np.reshape(stops, (-1, 2))) <= 0)
+    assert len(set(stops)) > 5
+    assert not np.any(np.asarray(block_lsqr(1e-5, atol=1.1 * g0)(A, b)))
+
+
+@pytest.mark.parametrize("shape", [(12, 20), (20, 12), (40, 45)])
+def test_block_solvers_exhaust_the_space(shape):
+    # The iteration ends when the blocks span the whole space, also if the block size
+    # exceeds or doesn't divide the smaller dimension of A
+    A, b = _spread_problem(*shape, jnp.float32)
+    x_ref = _ref_shift_eig(A, b, 1e-5, 0.0)
+    for make in (block_lsqr, block_lsmr):
+        for s, kmax in [(32, -(-min(shape) // 32)), (7, -(-min(shape) // 7))]:
+            x, k = jax.jit(make(1e-5, rtol=0.0, block_size=s)._solve)(A, b)
+            assert int(k) == kmax
+            assert _rel_err(x, x_ref) < 1e-3
+
+
+def test_block_solvers_with_many_columns():
+    # more columns than 2^15, which are not a multiple of 1024: A V is summed by chunks
+    A, b = _problem(40, 2**15 + 9, jnp.float32)
+    for make in (block_lsqr, block_lsmr):
+        x = make(rtol=1e-3, block_size=8)(A, b)
+        assert _rel_err(x, _ref_minnorm(A, b, 1e-5)) < 1e-5
+
+
+@pytest.mark.skipif(jax.device_count() == 1, reason="needs several devices")
+def test_block_solvers_distribute_the_parameter_space():
+    # A^† U is only summed over the devices for the part of the parameters held by each
+    # of them, for any number of parameters
+    n, m = 8 * jax.device_count(), 1001
+    A, b = _problem(n, m, jnp.float32)
+    A, b = to_distributed_array(A), to_distributed_array(b)
+    solver = block_lsqr(block_size=4)
+    assert _rel_err(solver(A, b), _ref_shift_eig(A, b, 1e-5, 0.0)) < 1e-2
+    hlo = block_lsqr.__call__.lower(solver, A, b).compile().as_text()
+    assert " reduce-scatter(" in hlo or " reduce-scatter-start(" in hlo
+    sizes = re.findall(r"= \w+\[(\d+),\d+\]\S* all-reduce(?:-start)?\(", hlo)
+    assert max(map(int, sizes)) < m
+
+
+@pytest.mark.parametrize("make", [lsmr, lsqr, block_lsqr])
 def test_iterative_solvers_follow_the_precision_of_A(make, x64):
     # b can be in a higher precision than A, e.g. the Ebar of `Supervised` with x64
     # and a single-precision default dtype
@@ -483,10 +619,10 @@ def test_eig_solvers_hold_no_double_precision_copy(make, wide, monkeypatch):
     # with the larger dimension of A, here cut into chunks of 256.
     ndevices = jax.device_count()
     small, large = 64, 4096 + (-4096) % ndevices  # no padding of the larger one
-    monkeypatch.setattr(array_module, "_CHUNK_SIZE", small * 256)
+    monkeypatch.setattr(linalg_module, "_CONVERTED_SIZE", small * 256)
     # no trace in another chunk size
-    array_module.gram.clear_cache()
-    array_module.matmul.clear_cache()
+    linalg_module.gram.clear_cache()
+    linalg_module.matmul.clear_cache()
     solver = make()
 
     def temp(large):
@@ -526,14 +662,19 @@ def test_lstsq_pinv_eig_sums_the_samples_like_the_noise_filter(is_complex, x64):
         (partial(lsqr, maxiter=4), (4096, 64)),
         (partial(lsmr, maxiter=4), (64, 4096)),
         (partial(lsmr, maxiter=4), (4096, 64)),
+        (partial(block_lsqr, block_size=2, maxiter=2), (64, 4096)),
+        (partial(block_lsqr, block_size=2, maxiter=2), (4096, 64)),
         (sgd_solver, (64, 4096)),
     ],
 )
-def test_solvers_hold_no_copy(make, shape, x64):
+def test_solvers_hold_no_copy(make, shape, x64, monkeypatch):
     # The compiled solvers hold nothing Jacobian-sized besides a float64 A. Measured by
     # the growth of the temporary memory with the larger dimension of A, in units of
     # the growth of |A|, which drops the fixed workspaces of the GPU libraries. The
-    # dimensions are multiples of the device count, without a padded copy of A.
+    # dimensions are multiples of the device count, without a padded copy of A. The
+    # vectors of the iterative solvers are larger than the cache.
+    monkeypatch.setattr(linalg_module, "_VECTOR_BYTES", 2**13)
+    linalg_module.matmul.clear_cache()
     solver = make()
     shape = tuple(d + (-d) % jax.device_count() for d in shape)
 
@@ -604,11 +745,13 @@ def test_double_precision_solvers_with_x64_disabled(is_complex):
     dtype64 = jnp.complex128 if is_complex else jnp.float64
     lsmr_solver = lsmr(rtol=1e-12, maxiter=4000, dtype=dtype64)
     lsqr_solver = lsqr(rshift=1e-8, rtol=1e-12, maxiter=4000, dtype=dtype64)
+    block_solver = block_lsqr(rshift=1e-8, rtol=1e-8, block_size=4, dtype=dtype64)
     for shape in EIG_SHAPES:
         dtype = jnp.complex64 if is_complex else jnp.float32
         A, b = _spread_problem(*shape, dtype, cond=10**2.5)
         cases = [
             (lsqr_solver, _ref_shift_eig(A, b, rshift=1e-8, ashift=0.0)),
+            (block_solver, _ref_shift_eig(A, b, rshift=1e-8, ashift=0.0)),
             (shift_solver, _ref_shift_eig(A, b, rshift=1e-12, ashift=1e-6)),
             (pinv_solver, _ref_pinv_eig(A, b, rtol=1e-12)),
             (lsmr_solver, np.linalg.lstsq(*_to64(A, b))[0]),

@@ -22,7 +22,7 @@ from ..utils import (
     precision_context,
     to_distributed_array,
 )
-from ..utils.array import _gram_blocks, _merge_gram
+from ..utils.linalg import _gram_blocks, _merge_gram
 
 
 class SR(StochasticQNGD):

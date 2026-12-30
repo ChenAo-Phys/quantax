@@ -9,6 +9,8 @@ from .solver import (
     pinvh_solve,
     lsqr,
     lsmr,
+    block_lsqr,
+    block_lsmr,
     minnorm_shift_eig,
     lstsq_shift_eig,
     auto_shift_eig,

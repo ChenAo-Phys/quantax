@@ -533,7 +533,7 @@ def test_preconditioned_obar_reuses_the_obar_buffer(cls):
 @pytest.mark.parametrize("cls", [SpringUpdater, MarchUpdater, AdamUpdater])
 def test_products_with_obar_are_sums(cls):
     # A matmul of Obar with a vector becomes a GEMV on GPU, whose autotuner asks for a
-    # second Obar when it is compiled, see `_product` in quantax/utils/array.py.
+    # second Obar when it is compiled, see `_product` in quantax/utils/linalg.py.
     updater = cls(lambda A, b: jnp.full(A.shape[1], b[0], A.dtype))
     Obar = to_distributed_array(jnp.ones((2 * NDEV, 3), jnp.float32))
     Ebar = to_distributed_array(jnp.ones(2 * NDEV, jnp.float32))

@@ -41,10 +41,20 @@ Array
     local_to_replicated
     to_replicated_numpy
     to_columns
-    gram
-    matmul
     array_extend
     array_set
+
+
+Linear algebra
+--------------------------------
+
+.. autosummary::
+    :nosignatures:
+    :toctree:
+
+    gram
+    matmul
+    cholesky_qr
 
 
 Precision

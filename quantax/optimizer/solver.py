@@ -18,8 +18,12 @@ from ..utils import (
     to_columns,
     gram,
     matmul,
+    cholesky_qr,
     double_precision,
+    make_mesh,
+    shmap,
     to_distributed_array,
+    to_replicated_array,
 )
 
 
@@ -169,14 +173,6 @@ def _golub_kahan(
     def lsqr_tol(normr):
         return jnp.maximum(rtol * damp * normr, atol)
 
-    def product(v):
-        # A v with 2^20 columns at a time. Every row of A reads the whole v, which slows
-        # GPUs down by up to 2x if it exceeds their cache. The slices need no
-        # communication, as A is distributed over its rows.
-        chunk = 2**20
-        starts = range(0, v.size, chunk)
-        return sum(matmul(A[:, i : i + chunk], v[i : i + chunk]) for i in starts)
-
     u, beta = normalize(b)
     v, alpha = normalize(matmul(A, u, adjoint=True))
     normb, normAb = beta, alpha * beta
@@ -199,7 +195,7 @@ def _golub_kahan(
         Q, u, v, alpha, x, h, alphabar, theta, rho_old, aux, normA2, min_normr = state
 
         # Golub-Kahan bidiagonalization, beta u = A v - alpha u, alpha v = A^† u - beta v
-        Av = product(v)
+        Av = matmul(A, v, sharding_axis=0)
         h = axpy(-theta / rho_old, h, (v, Av))
         Q = Q.at[k].set(u.conj())
         u = Av - alpha * u
@@ -404,6 +400,273 @@ class lsmr(Solver):
             rtol, atol = self.rtol / sqrt_n, self.atol / sqrt_n
             x, _ = _golub_kahan(A, b, rtol, atol, self.maxiter)
         return x.astype(input_dtype)
+
+
+def _block_golub_kahan(
+    A: jax.Array,
+    b: jax.Array,
+    trace: jax.Array,
+    shift: jax.Array,
+    rtol: float,
+    atol: float,
+    block_size: int,
+    maxiter: int,
+    min_gradient: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """
+    The solution x of min |Ax - b|^2 + shift |x|^2 and the number of iterations, with
+    trace = Tr(A^† A). See `block_lsqr` and, with `min_gradient`, `block_lsmr`.
+    """
+    # A V_k = U_k L_k^† + U_{k+1} R_{k+1} and A^† U_{k+1} = V_k R_{k+1}^† + V_{k+1} L_{k+1}
+    # with blocks U_k and V_k of s orthonormal columns. They give the block tridiagonal
+    # matrix T = V^† (A^† A + shift) V, with L_k L_k^† + R_{k+1}^† R_{k+1} + shift on the
+    # diagonal and E_{k+1} = L_{k+1} R_{k+1} below it. x = V y then solves T y = c with
+    # c = V^† A^† b (LSQR), or minimizes |T y - c| including the row of E_{k+1} (LSMR).
+    # T is reduced to a triangular matrix by a QR decomposition, one column at a time.
+    ndevices = jax.device_count()
+    A = array_extend(A, ndevices, axis=0)
+    b = array_extend(b, ndevices, axis=0)
+    n, m = A.shape
+    s = min(block_size, n, m)
+    # In exact arithmetic the blocks span the whole space after min(A.shape) / s steps.
+    maxiter = min(maxiter, -(-min(n, m) // s))
+    dtype, dtype_double = A.dtype, double_precision(A.dtype)
+    # Above the squared rounding errors of the products with A. The blocks have directions
+    # with only rounding errors if the space is exhausted, e.g. for A of a low rank.
+    shift_qr = (30 * jnp.finfo(dtype).eps) ** 2 * trace
+
+    def product(V):
+        return matmul(A, to_replicated_array(V)[:m], sharding_axis=0)
+
+    def adjoint_product(U):
+        # A^† U distributed over its rows, which are padded to a multiple of 1024 on every
+        # device for the speed of the products with V^†. An all-reduce would send as much
+        # as this and the gathering of V in `product`.
+        def fn(A, U):
+            AU = array_extend(matmul(A, U, adjoint=True), 1024 * ndevices)
+            return jax.lax.psum_scatter(AU, make_mesh().axis_names, tiled=True)
+
+        return shmap(fn, (0, 0), 0)(A, U)
+
+    def orthonormalize(X, basis):
+        # the QR decomposition of the part of X orthogonal to the columns of `basis`
+        X -= matmul(basis, matmul(basis, X, adjoint=True))
+        Q, R = cholesky_qr(X, shift_qr)
+        return Q, R.astype(dtype_double)
+
+    def norm(x):
+        return jnp.sqrt(jnp.vdot(x, x).real)
+
+    def converged(g, f):
+        return norm(g) <= jnp.maximum(rtol * jnp.sqrt(shift * f), atol)
+
+    # b and random vectors, which find the largest singular values of A early
+    norm_b = norm(b.astype(dtype_double))
+    b = b / jnp.where(norm_b == 0, 1, norm_b).astype(b.dtype)
+    # In 32 bits, as JAX can't generate them in 64 bits if x64 is disabled globally.
+    single = jnp.complex64 if jnp.iscomplexobj(b) else jnp.float32
+    key = jax.random.key(jnp.uint32(0))
+    random = jax.random.normal(key, (n, s - 1), single) / math.sqrt(n)
+    U = jnp.concatenate([b[:, None], random.astype(dtype)], axis=1)
+
+    # all the blocks U_k and V_k as columns, distributed over the rows
+    Us = to_distributed_array(jnp.zeros((n, maxiter * s), dtype))
+    U, R = cholesky_qr(U)
+    V = adjoint_product(U)
+    Vs = to_distributed_array(jnp.zeros((V.shape[0], maxiter * s), dtype))
+    V, L = orthonormalize(V, Vs)
+
+    # c, non-zero in the first block only, and the objective |A x - b|^2 + shift |x|^2
+    phibar = w = norm_b * (L @ R[:, 0])
+    f = norm_b**2
+    zeros = jnp.zeros((s, s), dtype_double)
+    E, G1 = zeros, jnp.identity(2 * s, dtype_double)
+    G2 = G1
+    # The triangular matrix, after 2 s rows of zeros and with ones in the unused columns,
+    # and its right-hand side
+    H = jnp.eye((maxiter + 2) * s, maxiter * s, -2 * s, dtype_double)
+    z = jnp.zeros(maxiter * s, dtype_double)
+    # the last diagonal block and entries of z for LSQR
+    last = (jnp.identity(s, dtype_double), jnp.zeros_like(phibar))
+    init = (Us, Vs, U, V, L, E, G1, G2, phibar, w, f, H, z, last)
+
+    def cond(value):
+        _, k, stop = value
+        return ~stop & (k < maxiter)
+
+    def body(value):
+        state, k, _ = value
+        Us, Vs, U, V, L, E, G1, G2, phibar, w, f, H, z, _ = state
+        Us = jax.lax.dynamic_update_slice_in_dim(Us, U, k * s, axis=1)
+        Vs = jax.lax.dynamic_update_slice_in_dim(Vs, V, k * s, axis=1)
+        # The blocks are orthogonalized against all the previous ones. Without that of V,
+        # the solution can be wrong while the residual of T y = c is small. The large
+        # component along the last block is subtracted first, for its rounding errors.
+        U_new = product(V) - matmul(U, L.conj().T.astype(dtype))
+        U, R = orthonormalize(U_new, Us)
+        V_new = adjoint_product(U) - matmul(V, R.conj().T.astype(dtype))
+        V, L_new = orthonormalize(V_new, Vs)
+
+        # the column of T, transformed like the last two ones
+        diag = L @ L.conj().T + R.conj().T @ R + shift * jnp.identity(s)
+        upper = G2.conj().T @ jnp.concatenate([zeros, E.conj().T])
+        lower = G1.conj().T @ jnp.concatenate([upper[s:], diag])
+        E = L_new @ R
+        G, rho = jnp.linalg.qr(jnp.concatenate([lower[s:], E]), mode="complete")
+        last = (lower[s:], phibar)
+
+        # The solution of LSQR: its last block y, minimum f, and gradient -V_{k+1} w
+        y = jnp.linalg.solve(*last)
+        f = jnp.maximum(f - jnp.vdot(w, y).real, 0.0)
+        w = -E @ y
+
+        zeta = G.conj().T @ jnp.concatenate([phibar, jnp.zeros_like(phibar)])
+        phibar = zeta[s:]
+        column = jnp.concatenate([upper[:s], lower[:s], rho[:s]])
+        H = jax.lax.dynamic_update_slice(H, column, (k * s, k * s))
+        z = jax.lax.dynamic_update_slice_in_dim(z, zeta[:s], k * s, axis=0)
+
+        stop = converged(phibar if min_gradient else w, f)
+        state = (Us, Vs, U, V, L_new, E, G, G1, phibar, w, f, H, z, last)
+        return state, k + 1, stop
+
+    value = (init, jnp.asarray(0), converged(phibar, f))
+    state, k, _ = jax.lax.while_loop(cond, body, value)
+    Vs, (H, z, last) = state[1], state[-3:]
+    if not min_gradient:
+        G, rho = jnp.linalg.qr(last[0])
+        zeta = G.conj().T @ last[1]
+        H = jax.lax.dynamic_update_slice(H, rho, ((k + 1) * s, (k - 1) * s))
+        z = jax.lax.dynamic_update_slice_in_dim(z, zeta, (k - 1) * s, axis=0)
+    y = jax.scipy.linalg.solve_triangular(H[2 * s :], z)
+    return to_replicated_array(matmul(Vs, y.astype(dtype)))[:m], k
+
+
+class block_lsqr(Solver):
+    r"""
+    The solver of the same least-square problem as `~quantax.optimizer.lsqr`,
+    :math:`\min_x \|Ax - b\|^2 + \epsilon \|x\|^2`, by a block version of the `LSQR
+    <https://doi.org/10.1145/355984.355989>`_ method. It multiplies :math:`A` with b and
+    random vectors at the same time. This takes several times fewer iterations, each of
+    which is only 2-4 times slower on a GPU, where the products are limited by reading
+    :math:`A` from the memory.
+
+    On several devices, :math:`A` is assumed to be distributed over its rows.
+    """
+
+    solver_type = SOLVER_TYPE.iterative
+    _min_gradient = False
+
+    def __init__(
+        self,
+        rshift: float = 1e-5,
+        ashift: float = 0.0,
+        rtol: float = 0.1,
+        atol: float = 0.0,
+        block_size: int = 32,
+        maxiter: int = 40,
+        dtype: DTypeLike | None = None,
+    ):
+        r"""
+        :param rshift:
+            The relative diagonal shift, entering the shift as
+            :math:`\epsilon = \mathrm{Tr}(A^† A) \times \mathrm{rshift} / \sqrt{d} + \mathrm{ashift}`,
+            with :math:`d` the smaller one of the numbers of rows and columns of
+            :math:`A`. Default to 1e-5.
+
+        :param ashift:
+            The absolute diagonal shift, default to 0.
+
+        :param rtol:
+            The relative tolerance, default to 0.1. The iteration stops when
+            :math:`\|g\| \le \mathrm{rtol} \sqrt{\epsilon f}`, with
+            :math:`g = A^† b - (A^† A + \epsilon I) x` and the minimized function
+            :math:`f = \|Ax - b\|^2 + \epsilon \|x\|^2`, which then exceeds its minimum
+            by at most :math:`\mathrm{rtol}^2 f`.
+
+            .. note::
+                The shift should be positive, as the tolerance vanishes without it.
+
+        :param atol:
+            The absolute tolerance of :math:`\|g\|`, default to 0.
+
+        :param block_size:
+            The number of vectors multiplied with :math:`A` at the same time, default to
+            32.
+
+        :param maxiter:
+            The maximum number of iterations, default to 40. As many blocks of vectors of
+            the sizes of b and x are stored, distributed over the devices.
+
+        :param dtype:
+            The dtype used in the iteration, default to the one of :math:`A`. A complex
+            :math:`A` needs a complex dtype. Another dtype holds a converted copy of
+            :math:`A`.
+        """
+        super().__init__(dtype)
+        self.rshift = rshift
+        self.ashift = ashift
+        self.rtol = rtol
+        self.atol = atol
+        self.block_size = block_size
+        self.maxiter = maxiter
+
+    def _solve(self, A: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """The solution and the number of iterations"""
+        input_dtype = A.dtype
+        dtype = input_dtype if self.dtype is None else self.dtype
+
+        # x64 for the small matrices, also with A and b in single precision
+        with precision_context(double_precision(dtype)):
+            A = _to_dtype(A, dtype)
+            b = _to_dtype(b, dtype)
+
+            trace = jnp.sum(jnp.abs(A) ** 2)
+            x, k = _block_golub_kahan(
+                A,
+                b,
+                trace,
+                _shift(trace, min(A.shape), self.rshift, self.ashift),
+                self.rtol,
+                self.atol,
+                self.block_size,
+                self.maxiter,
+                self._min_gradient,
+            )
+        return x.astype(input_dtype), k
+
+    @partial(jax.jit, static_argnums=0)
+    def __call__(self, A: jax.Array, b: jax.Array) -> jax.Array:
+        return self._solve(A, b)[0]
+
+
+class block_lsmr(block_lsqr):
+    r"""
+    The solver of the same problem as `~quantax.optimizer.block_lsqr` by a block version
+    of the `LSMR <https://arxiv.org/abs/1006.0758>`_ method. The iterations are the same,
+    but :math:`x` minimizes the residual :math:`\|g\|` of the shifted normal equation in
+    the space spanned by them, instead of the function :math:`f`.
+
+    On several devices, :math:`A` is assumed to be distributed over its rows.
+    """
+
+    _min_gradient = True
+
+    def __init__(
+        self,
+        rshift: float = 1e-5,
+        ashift: float = 0.0,
+        rtol: float = 0.05,
+        atol: float = 0.0,
+        block_size: int = 32,
+        maxiter: int = 40,
+        dtype: DTypeLike | None = None,
+    ):
+        """
+        The parameters of `~quantax.optimizer.block_lsqr`, with a default ``rtol`` of
+        0.05, which gives about the same accuracy as 0.1 there.
+        """
+        super().__init__(rshift, ashift, rtol, atol, block_size, maxiter, dtype)
 
 
 # =================================================================================
