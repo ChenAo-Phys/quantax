@@ -682,6 +682,18 @@ class Variational(State):
         params = to_replicated_array(params)
         return filter_tree_map(to_replicated_array, self._unravel_fn(params))
 
+    @eqx.filter_jit
+    def _update_model(self, model: PyTree, step: jax.Array) -> tuple[PyTree, jax.Array]:
+        # The model after the update, and whether the step is finite. ``model`` is an
+        # argument, so that new parameters don't trigger a recompilation.
+        finite = jnp.all(jnp.isfinite(step))
+        if not jnp.issubdtype(self.dtype, jnp.complexfloating):
+            step = step.real
+
+        step = -step.astype(self.dtype)
+        step = self.get_params_unflatten(step)
+        return apply_updates(model, step), finite
+
     def update(self, step: jax.Array) -> None:
         r"""
         Update the variational parameters of the state as
@@ -694,16 +706,12 @@ class Variational(State):
 
             The update direction is :math:`-\delta\theta` instead of :math:`\delta\theta`.
         """
-        if not jnp.all(jnp.isfinite(step)):
+        model, finite = self._update_model(self._model, step)
+        if not finite:
             if jax.process_index() == 0:
                 warn("Got invalid update step. The update is interrupted.")
             return
-        if not jnp.issubdtype(self.dtype, jnp.complexfloating):
-            step = step.real
-
-        step = -step.astype(self.dtype)
-        step = self.get_params_unflatten(step)
-        self._model = apply_updates(self._model, step)
+        self._model = model
 
     def save(self, file: str | Path | BinaryIO) -> None:
         """

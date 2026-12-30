@@ -1,4 +1,5 @@
 import itertools
+import logging
 import re
 import warnings
 from typing import Callable
@@ -442,6 +443,27 @@ def test_update_real_params_discard_imaginary_step(x64):
     after = vs.get_params_flatten()
     assert after.dtype == jnp.float64
     np.testing.assert_allclose(np.asarray(after), before - real_part, rtol=1e-12)
+
+
+def test_update_twice_compiles_once(x64, caplog):
+    # A second update starts from the parameters of the first one without compiling
+    # anything, and the parameters stay replicated.
+    vs = _variational("real")
+    before = np.asarray(vs.get_params_flatten())
+    step = np.linspace(0.1, 0.5, vs.nparams)
+    vs.update(jnp.asarray(step))
+    jax.config.update("jax_log_compiles", True)
+    try:
+        with caplog.at_level(logging.INFO, logger="jax"):
+            vs.update(jnp.asarray(step))
+    finally:
+        jax.config.update("jax_log_compiles", False)
+    assert not any("Compiling" in r.getMessage() for r in caplog.records)
+    assert all(
+        x.sharding.is_fully_replicated for x in jax.tree.leaves(vs.partition()[0])
+    )
+    after = np.asarray(vs.get_params_flatten())
+    np.testing.assert_allclose(after, before - 2 * step, rtol=1e-12)
 
 
 # ====================================================================

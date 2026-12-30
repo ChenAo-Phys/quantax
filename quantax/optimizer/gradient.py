@@ -1,4 +1,5 @@
 from typing import Optional
+from functools import partial
 from jax.typing import ArrayLike
 from warnings import warn
 import jax
@@ -19,11 +20,47 @@ def _interleave(z: jax.Array) -> jax.Array:
     return jnp.stack([z.real, z.imag], axis=-1).reshape(*z.shape[:-1], -1)
 
 
-def _to_rows(Ebar: jax.Array, state: Variational) -> jax.Array:
-    # an entry for each row of the Jacobian of the state, see VS_TYPE
-    if state.vs_type == VS_TYPE.real_or_holomorphic:
+def _to_rows(Ebar: jax.Array, vs_type: VS_TYPE) -> jax.Array:
+    # an entry for each row of the Jacobian of a state of this type, see VS_TYPE
+    if vs_type == VS_TYPE.real_or_holomorphic:
         return Ebar
     return _interleave(Ebar)
+
+
+@partial(jax.jit, static_argnums=3)
+def _Eloc_to_Ebar(
+    Eloc: jax.Array, r: ArrayLike | None, clip: float | None, vs_type: VS_TYPE
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    # Ebar of `EnergyGrad.get_Ebar` from the local energies, with the energy, its
+    # variance and the number of excluded samples. None is the trivial reweighting
+    # factor r = 1.
+    r = 1 if r is None else r
+    valid = jnp.isfinite(Eloc) & jnp.isfinite(r)
+    n_invalid = Eloc.size - jnp.count_nonzero(valid)
+
+    real_dtype = jnp.finfo(Eloc.dtype).dtype
+    weight = jnp.where(valid, r, 0).astype(real_dtype)
+    norm = jnp.mean(weight)
+    Emean = jnp.mean(jnp.where(valid, Eloc, 0) * weight) / norm
+    # invalid samples are pinned at Emean so they pass the clip with d = 0
+    Eloc = jnp.where(valid, Eloc, Emean)
+    Evar = jnp.abs(Eloc - Emean) ** 2
+    VarE = (jnp.mean(Evar * weight) / norm).real
+
+    if clip is not None:
+        sigma = jnp.sqrt(VarE)
+        d = Eloc - Emean
+        if jnp.iscomplexobj(Eloc):
+            d_real = jnp.clip(d.real, -clip * sigma, clip * sigma)
+            d_imag = jnp.clip(d.imag, -clip * sigma, clip * sigma)
+            d = d_real + 1j * d_imag
+        else:
+            d = jnp.clip(d, -clip * sigma, clip * sigma)
+        Eloc = Emean + d
+
+    Eloc -= jnp.mean(Eloc)
+    Eloc *= jnp.sqrt(weight / Eloc.size)
+    return _to_rows(Eloc, vs_type), Emean.real, VarE, n_invalid
 
 
 class EnergyGrad:
@@ -84,36 +121,12 @@ class EnergyGrad:
 
         Eloc = self._hamiltonian.Oloc(state, samples).astype(get_default_dtype())
         # the reweighting factor is updated in place by Oloc
-        r = 1 if samples.r is None else samples.r
-        valid = jnp.isfinite(Eloc) & jnp.isfinite(r)
-        n_invalid = Eloc.size - jnp.count_nonzero(valid)
+        Ebar, self._energy, self._VarE, n_invalid = _Eloc_to_Ebar(
+            Eloc, samples.r, self._clip, state.vs_type
+        )
         if n_invalid > 0 and jax.process_index() == 0:
             warn(f"{n_invalid} sample(s) with non-finite local energy excluded.")
-
-        real_dtype = jnp.finfo(get_default_dtype()).dtype
-        weight = jnp.where(valid, r, 0).astype(real_dtype)
-        norm = jnp.mean(weight)
-        Emean = jnp.mean(jnp.where(valid, Eloc, 0) * weight) / norm
-        self._energy = Emean.real
-        # invalid samples are pinned at Emean so they pass the clip with d = 0
-        Eloc = jnp.where(valid, Eloc, Emean)
-        Evar = jnp.abs(Eloc - Emean) ** 2
-        self._VarE = (jnp.mean(Evar * weight) / norm).real
-
-        if self._clip is not None:
-            sigma = jnp.sqrt(self._VarE)
-            d = Eloc - Emean
-            if jnp.iscomplexobj(Eloc):
-                d_real = jnp.clip(d.real, -self._clip * sigma, self._clip * sigma)
-                d_imag = jnp.clip(d.imag, -self._clip * sigma, self._clip * sigma)
-                d = d_real + 1j * d_imag
-            else:
-                d = jnp.clip(d, -self._clip * sigma, self._clip * sigma)
-            Eloc = Emean + d
-
-        Eloc -= jnp.mean(Eloc)
-        Eloc *= jnp.sqrt(weight / samples.nsamples)
-        return _to_rows(Eloc, state)
+        return Ebar
 
     def get_Ebar_dense(
         self, state: Variational, psi: jax.Array, symm: Symmetry, Ns: int
@@ -130,7 +143,7 @@ class EnergyGrad:
         self._energy = jnp.asarray(energy.real)
         Ebar = H_psi - dense * energy
         Ebar = jnp.asarray(Ebar.psi)
-        return _to_rows(array_extend(Ebar, psi.size), state)
+        return _to_rows(array_extend(Ebar, psi.size), state.vs_type)
 
 
 class OverlapGrad:
@@ -198,7 +211,7 @@ class OverlapGrad:
             else:
                 ratio = jnp.clip(ratio, -self._clip, self._clip)
         Ebar = -ratio * jnp.sqrt(weight / samples.nsamples)
-        return _to_rows(Ebar, state)
+        return _to_rows(Ebar, state.vs_type)
 
     def get_Ebar_dense(
         self,
@@ -221,4 +234,4 @@ class OverlapGrad:
 
         target_psi = self._target_psi
         Ebar = psi[:Ns] - target_psi / jnp.vdot(psi[:Ns], target_psi)
-        return _to_rows(array_extend(Ebar, psi.size), state)
+        return _to_rows(array_extend(Ebar, psi.size), state.vs_type)

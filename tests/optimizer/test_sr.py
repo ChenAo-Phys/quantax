@@ -28,6 +28,7 @@ from quantax.symmetry import Identity, TransND
 from quantax.optimizer import SR, SPRING, MARCH, AdamSR, ER, auto_shift_eig
 from quantax.optimizer import EnergyGrad, ExactQNGD, AdamUpdater
 from quantax.utils import to_distributed_array, to_replicated_array
+from quantax.utils import get_distributed_sharding
 
 from _dtype import use_dtype
 from _refs import (
@@ -93,6 +94,7 @@ def test_sr_estimators_match_reference(x64):
     # r is used, so Ebar matches the samples with the expected psi and r ...
     samples, expected = prob_only(make_samples(state, NS))
     Ebar = opt.get_Ebar(samples)
+    assert Ebar.sharding.is_equivalent_to(get_distributed_sharding(), 1)
     _assert_close(samples.psi, np.asarray(expected.psi))
     _assert_close(samples.r, np.asarray(expected.r))
     _assert_close(Ebar, ref_energy_ebar(state, H, expected)[0])
