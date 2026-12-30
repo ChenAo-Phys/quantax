@@ -122,7 +122,7 @@ class Variational(State):
         model: Callable[[jax.Array], PsiArray],
         param_file: str | Path | BinaryIO | None = None,
         symm: Symmetry | None = None,
-        max_parallel: int | tuple[int, int] | tuple[int, int, int] | None = None,
+        max_parallel: int | tuple[int, int] | tuple[int, int, int] | None = 8192,
         use_ref: bool = True,
     ):
         r"""
@@ -143,10 +143,12 @@ class Variational(State):
             :math:`\psi(s) = \sum_i \omega_i \, f(T_i s) / n_{symm}`
 
         :param max_parallel:
-            The maximum chunk size allowed per device.
+            The maximum chunk size allowed per device, default to 8192.
             Specifying a limited value is important for avoiding memory overflow.
             For many hamiltonians, this also helps to improve the efficiency
             by keeping a constant amount of forward pass and avoiding re-jitting.
+            With ``symm``, each configuration in the chunk is evaluated
+            ``symm.nsymm`` times, so a smaller value might be necessary.
 
             .. note::
 
@@ -156,10 +158,10 @@ class Variational(State):
             The allowed input formats are:
 
             - None:
-                No chunk size (default).
+                No chunk size.
 
             - int:
-                The same chunk size for all forward and backward passes.
+                The same chunk size for all forward and backward passes (default).
 
             - Tuple[int, int]:
                 (forward chunk, backward chunk)

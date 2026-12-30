@@ -95,7 +95,7 @@ Measure those first instead; any `psi` you attach yourself must come from
 **Off-diagonal**: `Oloc` needs forward passes on all connected configurations
 `s'` — this dominates the measurement cost. To keep it cheap:
 
-- Set `max_parallel` in `Variational`. It is a per-device chunk of *input*
+- Set `max_parallel` in `Variational` (default 8192). It is a per-device chunk of *input*
   configurations: under `symm=`, every forward evaluates chunk x `symm.nsymm`
   images, so budget memory for that and never multiply the chunk by `nsymm`.
   Sampling never pads a batch below the chunk, but every `Oloc` call rounds its

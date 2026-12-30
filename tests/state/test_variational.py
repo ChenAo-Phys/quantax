@@ -295,6 +295,11 @@ def test_max_parallel_parsing(max_parallel, expected):
     assert (vs.forward_chunk, vs.backward_chunk, vs.ref_chunk) == expected
 
 
+def test_default_max_parallel():
+    vs = Variational(_ref_model())
+    assert (vs.forward_chunk, vs.backward_chunk, vs.ref_chunk) == (8192, 8192, 8192)
+
+
 @pytest.mark.parametrize(
     "max_parallel,use_ref,expected",
     [

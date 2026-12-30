@@ -5,7 +5,7 @@ description: Perform time benchmarks to prepare for large-scale simulations. (1)
 
 # Batch size scaling
 
-Batch size is set by `max_parallel` in `quantax.state.Variational` — the maximum number of input configurations per forward or backward pass **per device**. It strongly affects speed and stability:
+Batch size is set by `max_parallel` in `quantax.state.Variational` — the maximum number of input configurations per forward or backward pass **per device**, 8192 by default. It strongly affects speed and stability:
 
 - Too small: underuses GPU FLOPS.
 - Too large: risks memory overflow (worst in the Jacobian), and pads every local-energy call up to a multiple of the chunk. The padding is minor for a Hamiltonian with many connected configurations per sample, but dominates for operators with only a few (see the `measure` skill).
