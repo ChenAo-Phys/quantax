@@ -76,7 +76,14 @@ if jax.process_index() == 0:
     mesh_shape = dict(qtx.utils.make_mesh().shape)
     print(f"Mesh {mesh_shape}, device kind: {jax.devices()[0].device_kind}", flush=True)
 
-PRECOMPILED = ("jit__sweep_variational", "jit_batch_forward", "jit_jacobian_fn")
+# the solve is `jit_update` (SR, SPRING) or `jit___call` (MARCH, AdamSR)
+PRECOMPILED = (
+    "jit__sweep_variational",
+    "jit_batch_forward",
+    "jit_jacobian_fn",
+    "jit_update",
+    "jit___call",
+)
 
 
 class CacheReport(logging.Handler):
@@ -110,11 +117,11 @@ symm = symm @ qtx.symmetry.SpinInverse()
 model = qtx.model.ResConv(nblocks=4, channels=16, kernel_size=3)
 state = qtx.state.Variational(model, symm=symm, max_parallel=MAX_PARALLEL)
 sampler = qtx.sampler.SpinExchange(state, NSAMPLES)
-# ------------------------------------------------------------------------------
-assert sampler.nsamples == NSAMPLES  # MixSampler: the sum of the components'
 
 H = qtx.operator.Heisenberg(J=[1.0, 0.5], neighbor=[1, 2], msr=True)
 optimizer = qtx.optimizer.SR(state, H)
+# ------------------------------------------------------------------------------
+assert sampler.nsamples == NSAMPLES  # MixSampler: the sum of the components'
 
 for i in range(10):
     samples = sampler.sweep()
