@@ -143,6 +143,12 @@ def test_get_obar_pads_columns_for_the_solver(cls, x64, monkeypatch):
             spins = to_distributed_array(jnp.ones((n, state.Nmodes), jnp.int8))
             assert opt.get_Obar(spins).shape == (2 * n, ncols(state) + npad)
 
+    # for the iterative solvers, up to a multiple of 1024 for more than 2^15 columns
+    opt = cls(state, H, solver=lsmr())
+    for columns, npad in [(2**15 - 5, 0), (2**15 + 5, 1019), (2**16, 0)]:
+        monkeypatch.setattr(opt, "_ncols", columns)
+        assert opt._pad_nparams(few) == opt._pad_nparams(many) == npad
+
 
 @pytest.mark.parametrize("kind", ["holomorphic", "real_to_complex"])
 def test_get_obar_zeroes_nan_jacobian_entries(kind, x64, monkeypatch):

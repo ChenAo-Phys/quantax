@@ -68,8 +68,8 @@ class Solver:
     For non-holomorphic and real-to-complex states, :math:`A` and b are real, with the
     real and imaginary parts of each sample in two adjacent rows, see
     `~quantax.state.VS_TYPE`. The solvers forming :math:`A A^†` shouldn't rely on this
-    order: they may get :math:`A` and b with their rows permuted alike, and :math:`A`
-    with zero columns appended.
+    order: they may get :math:`A` and b with their rows permuted alike. They and the
+    iterative solvers may get :math:`A` with zero columns appended.
     """
 
     solver_type: SOLVER_TYPE = SOLVER_TYPE.unspecified

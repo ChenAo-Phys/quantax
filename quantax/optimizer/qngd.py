@@ -141,13 +141,18 @@ class QNGD:
     def _pad_nparams(self, nsamples: int) -> int:
         """
         The number of zero columns appended to the Jacobian of `nsamples` samples or
-        basis states, for the solvers that need a multiple of the device count.
+        basis states, for the solvers that need a multiple of the device count, and for
+        the iterative ones, which are faster with a multiple of 1024.
         """
         rows = 1 if self.vs_type == VS_TYPE.real_or_holomorphic else 2
         is_minnorm = self.solver.solver_type == SOLVER_TYPE.minnorm
         is_auto = self.solver.solver_type == SOLVER_TYPE.auto
         if is_minnorm or (is_auto and rows * nsamples < self._ncols):
             return -self._ncols % jax.device_count()
+        # A product of matrices that sums over more than 2^15 columns is up to 4x slower
+        # on a GPU if their number is no multiple of 1024.
+        if self.solver.solver_type == SOLVER_TYPE.iterative and self._ncols > 2**15:
+            return -self._ncols % 1024
         return 0
 
     @partial(jax.jit, static_argnums=0)
