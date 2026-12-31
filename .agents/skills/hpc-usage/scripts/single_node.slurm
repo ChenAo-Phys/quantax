@@ -16,7 +16,9 @@ export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=10
 # - The fusion autotuner benchmarks kernels on freshly-allocated operand-sized
 #   buffers, which OOMs when an op touches near-GPU-sized arrays (e.g. a big
 #   Jacobian). Networks run as fast without it. Don't add
-#   --xla_gpu_enable_triton_gemm=false, which slows transformers down 1.3-1.6x.
+#   --xla_gpu_enable_triton_gemm=false: it slows transformers down 1.3-1.6x, and
+#   real matrix products with a slice, e.g. A @ V[:m], up to 80x, as XLA doesn't
+#   autotune them then. It doesn't save memory for the block solvers either.
 #   Do NOT use a global --xla_gpu_autotune_level=0 instead: it de-tunes
 #   convolutions and slowed sampling 10-70x. On jax >= 0.10 the GEMM autotuner
 #   (incl. cuBLASLt) also profiles on fresh operand-sized buffers at COMPILE
@@ -26,6 +28,8 @@ export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=10
 #   profile configs', disable autotuning for that jit only (verified for the
 #   lsmr solve; expected but untested for the f64 cuBLASLt GEMM of *_eig solvers):
 #     jax.jit(f, compiler_options={"xla_gpu_autotune_level": 0})
+#   Not for the block solvers, which are 2.5x slower without autotuning: use the
+#   precompile skill for them.
 # - A stuck NCCL rendezvous aborts after 10 min instead of hanging; raise the
 #   timeout for very large jobs (a healthy 1024-GPU clique init took ~9 min).
 export XLA_FLAGS="--xla_gpu_experimental_enable_fusion_autotuner=false --xla_gpu_nccl_termination_timeout_seconds=600"
