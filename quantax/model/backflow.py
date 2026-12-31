@@ -5,7 +5,7 @@ from jax.typing import DTypeLike
 import equinox as eqx
 import fermix
 from ..global_defs import get_sites
-from ..nn import fermion_idx, fermion_inverse_sign
+from ..nn import fermion_idx, ordering_sign
 from ..utils import LogArray
 
 
@@ -67,7 +67,7 @@ class GeneralDetBackflow(eqx.Module):
         if self.dtype is not None:
             U = U.astype(self.dtype)
         sign, logabs = fermix.slogdet(U[idx, :])
-        return LogArray(sign, logabs) * fermion_inverse_sign(s)
+        return LogArray(sign, logabs) * ordering_sign(s)
 
 
 class RestrictedDetBackflow(eqx.Module):
@@ -115,7 +115,7 @@ class RestrictedDetBackflow(eqx.Module):
         sign_up, logabs_up = fermix.slogdet(U[idx_up, :])
         sign_dn, logabs_dn = fermix.slogdet(U[idx_dn, :])
         psi = LogArray(sign_up, logabs_up) * LogArray(sign_dn, logabs_dn)
-        return psi * fermion_inverse_sign(s)
+        return psi * ordering_sign(s)
 
 
 class UnrestrictedDetBackflow(eqx.Module):
@@ -173,7 +173,7 @@ class UnrestrictedDetBackflow(eqx.Module):
         sign_up, logabs_up = fermix.slogdet(Uup[idx_up, :])
         sign_dn, logabs_dn = fermix.slogdet(Udn[idx_dn, :])
         psi = LogArray(sign_up, logabs_up) * LogArray(sign_dn, logabs_dn)
-        return psi * fermion_inverse_sign(s)
+        return psi * ordering_sign(s)
 
 
 class GeneralPfBackflow(eqx.Module):
@@ -220,7 +220,7 @@ class GeneralPfBackflow(eqx.Module):
             G = G.astype(self.dtype)
         G = G[idx, :][:, idx]
         sign, logabs = fermix.slogpf((G - G.T) / 2)
-        return LogArray(sign, logabs) * fermion_inverse_sign(s)
+        return LogArray(sign, logabs) * ordering_sign(s)
 
 
 class BCS_Backflow(eqx.Module):
@@ -270,4 +270,4 @@ class BCS_Backflow(eqx.Module):
         sign, logabs = fermix.slogdet(F)
         n = F.shape[0]
         sign *= (-1) ** (n * (n - 1) // 2)
-        return LogArray(sign, logabs) * fermion_inverse_sign(s)
+        return LogArray(sign, logabs) * ordering_sign(s)

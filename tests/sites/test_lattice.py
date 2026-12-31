@@ -211,9 +211,9 @@ def test_bond_signs_are_translation_covariant(lattice, n_neighbor):
         T = Translation(vector)
         U = np.zeros((N, N))
         # the elements are the powers of the generator g, with the sign of
-        # c_i -> s_i c_g(i) stored on the site g(i)
+        # c_i -> s_i c_g(i) stored on the site i
         g = np.asarray(T._perm[1])
-        U[g, np.arange(N)] = np.asarray(T._perm_sign[1])[g]
+        U[g, np.arange(N)] = np.asarray(T._perm_sign[1])
         for bonds in shells:
             sign = lattice.sign[bonds[:, 0], bonds[:, 1]]
             h = np.zeros((N, N))
@@ -272,10 +272,22 @@ def test_plot_hides_boundary_bonds():
     assert len(axes.lines) == 25
     # one index label per site, one color per sublattice
     assert len(axes.texts) == lattice.Nsites
-    colors = axes.collections[0].get_facecolors()
+    colors = np.asarray(axes.collections[0].get_facecolor())
     assert np.all(colors[:9] == colors[0]) and np.all(colors[9:] == colors[9])
     assert not np.array_equal(colors[0], colors[9])
-    plt.close(fig)
+    # 0 hides all bonds
+    assert len(lattice.plot(neighbor_bonds=0).axes[0].lines) == 0
+    plt.close("all")
+
+
+def test_plot_3d():
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    (axes,) = Lattice([2, 2, 2], np.eye(3), boundary=0).plot().axes
+    assert len(axes.lines) == 12  # the edges of a cube
+    plt.close("all")
 
 
 # --- error handling ---

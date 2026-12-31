@@ -1,7 +1,7 @@
 import pytest
 import numpy as np
 import jax.numpy as jnp
-from quantax.sites import Sites, Grid, Square, Triangular
+from quantax.sites import Sites, Grid, Lattice, Square, Triangular
 import quantax.symmetry as sym
 from _dtype import use_dtype
 
@@ -227,6 +227,73 @@ def test_lineartransform_not_symmetry_raises():
     with pytest.raises(ValueError):
         # scaling does not map the lattice onto itself
         sym.LinearTransform(np.array([[2.0, 0.0], [0.0, 1.0]]))
+
+
+def _honeycomb(boundary, particle_type):
+    basis_vectors = np.sqrt(3) * np.array([[np.sqrt(0.75), 0.5], [np.sqrt(0.75), -0.5]])
+    offsets = [[0, 0], [1, 0]]
+    return Lattice([3, 3], basis_vectors, offsets, boundary, particle_type)
+
+
+@pytest.mark.parametrize("particle_type", ["spinless_fermion", "spinful_fermion"])
+@pytest.mark.parametrize(
+    "make_lattice, boundary, make_symm",
+    [
+        (lambda *a: Grid([4, 4], *a), -1, lambda c: sym.C4v(c, "B1")),
+        (lambda *a: Grid([4, 4], *a), -1, lambda c: sym.C4v(c, "E")),
+        (lambda *a: Grid([3, 4], *a), [-1, 1], lambda c: sym.Flip(0, c)),
+        (lambda *a: Grid([3, 4], *a), [-1, 0], lambda c: sym.Flip(0, c)),
+        (lambda *a: Triangular(3, *a), -1, lambda c: sym.Rotation(np.pi, center=c)),
+        (lambda *a: Triangular(3, *a), [1, -1], lambda c: sym.Flip(1, c)),
+        (_honeycomb, -1, lambda c: sym.Flip(1, c)),
+    ],
+    ids=["C4v", "C4v-E", "flip", "flip-open", "tri-C2", "tri-flip", "honeycomb-flip"],
+)
+def test_antiperiodic_boundary_signs(make_lattice, boundary, make_symm, particle_type):
+    # A fermion moved across an anti-periodic boundary picks up a sign, as for the
+    # translations. Every group element should then keep the hopping matrix with the
+    # boundary signs, for any center: a transformation about a site moves other sites
+    # across the boundary, unlike the one about the middle of a square lattice.
+    lattice = make_lattice(boundary, particle_type)
+    N = lattice.Nsites
+    hopping = np.zeros((N, N))
+    for (i, j), s in zip(*lattice.get_neighbor(1, return_sign=True)):
+        hopping[i, j] += s
+        hopping[j, i] += s
+    nblocks = lattice.Nmodes // N
+    hopping = np.kron(np.eye(nblocks), hopping)
+
+    has_sign = []
+    for center in (None, lattice.coord[2]):
+        symm = make_symm(center)
+        for perm, sign in zip(np.asarray(symm._perm), np.asarray(symm._perm_sign)):
+            # c_i^dag -> sign[i] c_perm[i]^dag
+            U = np.zeros_like(hopping)
+            U[perm, np.arange(perm.size)] = sign
+            assert np.array_equal(U @ hopping @ U.T, hopping)
+        has_sign.append(bool(np.any(np.asarray(symm._perm_sign) == -1)))
+    assert has_sign[1]
+
+
+@pytest.mark.parametrize(
+    "extent, triangular, boundary, make_symm",
+    [
+        ([4, 4], False, [-1, 1], lambda: sym.Rotation(np.pi / 2)),
+        ([4, 4], False, [-1, 1], lambda: sym.C4v(repr="B1")),
+        ([4, 4], False, [1, 0], lambda: sym.Rotation(np.pi / 2)),
+        ([3, 3], True, [-1, -1], lambda: sym.Rotation(np.pi / 3, center=[0, 0])),
+        ([3, 3], True, [-1, -1], lambda: sym.D6(center=[0, 0], repr="E1")),
+        ([3, 3], True, [-1, 1], lambda: sym.Rotation(np.pi / 3, center=[0, 0])),
+        # every site is mapped to a site, but the supercell is not mapped to itself
+        ([3, 4], True, [1, 1], lambda: sym.Flip(center=[0, 0])),
+    ],
+    ids=["C4", "C4v", "C4-open", "C6", "D6-E1", "C6-mixed", "flip-3x4"],
+)
+def test_incompatible_boundary_raises(extent, triangular, boundary, make_symm):
+    basis_vectors = [[1, 0], [0.5, np.sqrt(0.75)]] if triangular else np.eye(2)
+    Lattice(extent, basis_vectors, None, boundary, "spinless_fermion")
+    with pytest.raises(ValueError, match="boundary"):
+        make_symm()
 
 
 # --- C4v ---

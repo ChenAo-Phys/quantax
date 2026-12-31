@@ -1,3 +1,6 @@
+import itertools
+import logging
+import re
 import warnings
 from typing import Callable
 import numpy as np
@@ -10,14 +13,17 @@ from quantax.sites import Chain
 from quantax.symmetry import Translation, Z2Inversion, SpinInverse
 from quantax.state import Variational, VS_TYPE
 from quantax.nn import RefModel, prod_by_log
-from quantax.utils import array_extend, to_distributed_array
+from quantax.utils import array_extend, to_distributed_array, get_distributed_sharding
 from _dtype import use_dtype
 
 # `Variational` wraps an Equinox model and exposes the forward pass (`__call__` /
 # `fast_forward`), the log-derivative Jacobian (1/psi dpsi/dtheta), parameter
 # (un)flattening, in-place updates, the local-update (`RefModel`) paths, and
 # serialization. The four `VS_TYPE`s distinguish the parameter/output dtype
-# combinations, which mainly change the Jacobian layout (see `quantax.state.VS_TYPE`).
+# combinations, which mainly change the Jacobian layout (see `quantax.state.VS_TYPE`):
+# a row per sample for real and holomorphic states, and for non-holomorphic and
+# real-to-complex states a real matrix with the real and imaginary parts of each
+# sample in two adjacent rows.
 #
 # The tests use `_Dense`, the `SingleDense` architecture psi(s) = prod f(W s + b)
 # with a numpy init: the library init calibrates its weight scale with eager ops
@@ -175,12 +181,42 @@ def _bare_psi(model, spins):
     return np.asarray(jax.jit(jax.vmap(model))(jnp.asarray(spins)))
 
 
+REAL_ROWS_TYPES = (VS_TYPE.non_holomorphic, VS_TYPE.real_to_complex)
+
+
+def _jacobian_values(vs, jac, nsamples):
+    """
+    Check the layout of ``jac = vs.jacobian(s)`` and return its values as one numpy
+    array of a row per sample, Jr + i Ji for the real rows of a non-holomorphic or
+    real-to-complex state. Real and holomorphic states give a row per sample in the
+    default dtype, non-holomorphic and real-to-complex states two rows per sample,
+    its real and imaginary parts, in the real counterpart of the default dtype. The
+    rows are distributed over the devices like the samples, with both rows of a
+    sample on the same device, and there are ``nparams`` columns, or ``2 nparams``
+    for [d/dRe(theta), d/dIm(theta)] if non-holomorphic.
+    """
+    default = np.dtype(qtx.get_default_dtype())
+    real_rows = vs.vs_type in REAL_ROWS_TYPES
+    rows, dtype = (2, np.zeros((), default).real.dtype) if real_rows else (1, default)
+    ncols = (2 if vs.vs_type == VS_TYPE.non_holomorphic else 1) * vs.nparams
+    assert isinstance(jac, jax.Array)
+    assert jac.dtype == dtype and jac.shape == (rows * nsamples, ncols)
+    assert jac.sharding.is_equivalent_to(get_distributed_sharding(), 2)
+    jac = np.asarray(jac)
+    if real_rows:
+        jac = jac.reshape(nsamples, 2, ncols)
+        return jac[:, 0] + 1j * jac[:, 1]
+    return jac
+
+
 def _fd_jacobian(vs, spins, eps=1e-6):
     """
     Central finite-difference ground truth for the Jacobian 1/psi dpsi/dtheta, laid
-    out like `vs.vs_type`. Reconstructs psi from a flat parameter vector through the
-    public (un)flatten / combine API, independent of `Variational.jacobian`, and
-    evaluates all perturbations in one jitted call.
+    out like `vs.vs_type` and complex for complex outputs, i.e. Jr + i Ji of the
+    two real rows of a sample.
+    Reconstructs psi from a flat parameter vector through the public (un)flatten /
+    combine API, independent of `Variational.jacobian`, and evaluates all
+    perturbations in one jitted call.
     """
     _, others = vs.partition()
     flat0 = vs.get_params_flatten()
@@ -257,6 +293,11 @@ def test_mixed_param_dtypes_raises():
 def test_max_parallel_parsing(max_parallel, expected):
     vs = Variational(_ref_model(), max_parallel=max_parallel)
     assert (vs.forward_chunk, vs.backward_chunk, vs.ref_chunk) == expected
+
+
+def test_default_max_parallel():
+    vs = Variational(_ref_model())
+    assert (vs.forward_chunk, vs.backward_chunk, vs.ref_chunk) == (8192, 8192, 8192)
 
 
 @pytest.mark.parametrize(
@@ -348,11 +389,15 @@ def test_antiunitary_symmetry_is_not_holomorphic(x64):
     np.testing.assert_allclose(psi, expected, rtol=1e-12)
     np.testing.assert_allclose(np.asarray(vs(-SPINS)), psi.conj(), rtol=1e-12)
 
+    # The Jacobian is real with two rows per sample and 2*nparams columns, although
+    # the model itself is holomorphic.
     spins = np.concatenate([np.roll(SPINS, -d, axis=0) for d in range(NDEV)])
-    jac = np.asarray(vs.jacobian(_shard(spins)))
-    assert jac.shape == (spins.shape[0], 2 * vs.nparams)
+    jac = _jacobian_values(vs, vs.jacobian(_shard(spins)), spins.shape[0])
     fd = _fd_jacobian(vs, spins)
     assert np.abs(fd.real).max() > 0.1 and np.abs(fd.imag).max() > 0.1
+    # the derivatives w.r.t. Re(theta) and Im(theta) are not related by a factor i
+    n = vs.nparams
+    assert np.abs(fd[:, n:] - 1j * fd[:, :n]).max() > 0.1
     np.testing.assert_allclose(jac, fd, rtol=1e-6, atol=1e-8)
 
 
@@ -403,6 +448,27 @@ def test_update_real_params_discard_imaginary_step(x64):
     after = vs.get_params_flatten()
     assert after.dtype == jnp.float64
     np.testing.assert_allclose(np.asarray(after), before - real_part, rtol=1e-12)
+
+
+def test_update_twice_compiles_once(x64, caplog):
+    # A second update starts from the parameters of the first one without compiling
+    # anything, and the parameters stay replicated.
+    vs = _variational("real")
+    before = np.asarray(vs.get_params_flatten())
+    step = np.linspace(0.1, 0.5, vs.nparams)
+    vs.update(jnp.asarray(step))
+    jax.config.update("jax_log_compiles", True)
+    try:
+        with caplog.at_level(logging.INFO, logger="jax"):
+            vs.update(jnp.asarray(step))
+    finally:
+        jax.config.update("jax_log_compiles", False)
+    assert not any("Compiling" in r.getMessage() for r in caplog.records)
+    assert all(
+        x.sharding.is_fully_replicated for x in jax.tree.leaves(vs.partition()[0])
+    )
+    after = np.asarray(vs.get_params_flatten())
+    np.testing.assert_allclose(after, before - 2 * step, rtol=1e-12)
 
 
 # ====================================================================
@@ -456,18 +522,91 @@ def test_jacobian_matches_finite_differences(kind, log_output, symm, max_paralle
     # an orbit, so rows repeat; cycling SPINS makes the per-device blocks differ, so
     # rows returned in the wrong device order are caught.
     spins = np.concatenate([np.roll(SPINS, -d, axis=0) for d in range(NDEV)])
-    jac = np.asarray(vs.jacobian(_shard(spins)))
-    # non_holomorphic stacks d/dRe and d/dIm, so it has 2*nparams columns; all
-    # complex-output types store a complex Jacobian.
-    ncols = (2 if vs_type == VS_TYPE.non_holomorphic else 1) * vs.nparams
-    assert jac.shape == (spins.shape[0], ncols)
-    assert jac.dtype == qtx.get_default_dtype()
+    # non_holomorphic has the 2*nparams columns d/dRe and d/dIm; non_holomorphic and
+    # real_to_complex return two real rows per sample, the other types one row
+    jac = _jacobian_values(vs, vs.jacobian(_shard(spins)), spins.shape[0])
 
     fd = _fd_jacobian(vs, spins)
     if jnp.issubdtype(qtx.get_default_dtype(), jnp.complexfloating):
         # dropping either the magnitude or the phase gradient would be caught
         assert np.abs(fd.real).max() > 0.1 and np.abs(fd.imag).max() > 0.1
     np.testing.assert_allclose(jac, fd, rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.parametrize("kind", ["non_holomorphic", "real_to_complex"])
+def test_jacobian_real_rows_chunked_backward(kind, x64):
+    # The chunked backward pass loops over chunks of the batch of each device and
+    # writes the two rows of each sample into the Jacobian of the device: 6 samples
+    # per device in 3 chunks of 2, or in a chunk of 4 followed by a shorter one of 2.
+    # The rows must keep the order of the samples and their distribution over the
+    # devices.
+    # The forward chunk (16, larger than the batch) doesn't enter the Jacobian.
+    model = _dense_model(kind)
+    nsamples = 6 * NDEV
+    # The 16 configurations in a random order, repeated: the 6 samples of a device
+    # are distinct and have distinct Jacobian rows without symmetry, so a misplaced
+    # row is caught.
+    basis = np.array(list(itertools.product([1, -1], repeat=4)), dtype=np.int8)
+    spins = np.resize(np.random.default_rng(1).permutation(basis), (nsamples, 4))
+    s = _shard(spins)
+
+    vs = Variational(model)  # the reference without chunks
+    expected = _jacobian_values(vs, vs.jacobian(s), nsamples)
+    np.testing.assert_allclose(expected, _fd_jacobian(vs, spins), rtol=1e-6, atol=1e-8)
+    for backward_chunk in (2, 4):
+        vs = Variational(model, max_parallel=(16, backward_chunk))
+        assert vs.backward_chunk == backward_chunk
+        jac = _jacobian_values(vs, vs.jacobian(s), nsamples)
+        # the same per-sample gradients, up to the rounding of a different batch
+        np.testing.assert_allclose(jac, expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("kind", ["real", "non_holomorphic", "real_to_complex"])
+def test_jacobian_pads_zero_columns_without_a_copy(kind, x64):
+    # `pad_nparams` appends zero columns after all others, also after the derivatives
+    # w.r.t. the imaginary parts of the parameters. They are generated in the chunks
+    # of the backward pass, 6 samples per device in 3 chunks of 2, so the temporary
+    # memory doesn't grow by a second Jacobian, as it does for a pad of the output.
+    vs = Variational(_dense_model(kind), max_parallel=(16, 2))
+    nsamples, npad = 6 * NDEV, 3
+    s = _shard(_spins(nsamples))
+    expected = vs.jacobian(s)
+    jac = vs.jacobian(s, pad_nparams=npad)
+    assert jac.dtype == expected.dtype
+    assert jac.shape == (expected.shape[0], expected.shape[1] + npad)
+    assert jac.sharding.is_equivalent_to(get_distributed_sharding(), 2)
+    np.testing.assert_allclose(jac[:, :-npad], expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(np.asarray(jac[:, -npad:]), 0)
+
+    def temp_size(npad):
+        s_large = _shard(_spins(600 * NDEV))
+        lowered = vs._grad_vmap.lower(vs.model, s_large, npad)
+        return lowered.compile().compiled.memory_analysis().temp_size_in_bytes
+
+    J = 100 * expected.nbytes / NDEV  # on each device, for the 600 samples
+    assert temp_size(npad) - temp_size(0) < 0.1 * J
+
+
+@pytest.mark.parametrize("kind", ["real", "real_to_complex"])
+def test_jacobian_is_in_the_default_dtype(kind, x64):
+    # The Jacobian is in the default dtype, and the real rows in its real counterpart
+    # (complex128, so float64), not of the parameters, also for the single-precision
+    # parameters that the models of quantax use with a double-precision default dtype.
+    param_dtype, _, _, _, vs_type = KINDS[kind]
+    single = jnp.complex64 if param_dtype == jnp.complex128 else jnp.float32
+    model32 = jax.tree.map(lambda x: x.astype(single), _dense_model(kind))
+    vs32 = Variational(model32)
+    assert vs32.dtype == single and vs32.vs_type == vs_type
+    spins = np.concatenate([np.roll(SPINS, -d, axis=0) for d in range(NDEV)])
+    s = _shard(spins)
+    jac = _jacobian_values(vs32, vs32.jacobian(s), spins.shape[0])
+
+    # The same parameters in double precision; the single-precision forward and
+    # backward passes of these O(1) values agree with it to ~2e-7 (a 50x margin).
+    vs64 = Variational(jax.tree.map(lambda x: x.astype(param_dtype), model32))
+    expected = _jacobian_values(vs64, vs64.jacobian(s), spins.shape[0])
+    assert np.abs(expected).max() < 10
+    np.testing.assert_allclose(jac, expected, rtol=1e-5, atol=1e-5)
 
 
 # ====================================================================
@@ -489,10 +628,10 @@ def test_ref_paths_match_call(x64):
     s_new = s_old.copy()
     s_new[:, [0, 2]] *= -1
     # Connected configurations as in the local energy: flip site j of every sample,
-    # with idx_segment pointing each one to its sample.
+    # with idx_segment pointing each one to its sample on the same device.
     flips = [np.where(np.arange(4) == j, -1, 1).astype(np.int8) for j in (1, 3)]
-    s_conn = np.concatenate([s_old * flip for flip in flips])
-    idx_segment = np.tile(np.arange(n), 2)
+    s_conn = np.stack([s_old * flip for flip in flips], axis=1).reshape(2 * n, -1)
+    idx_segment = np.repeat(np.arange(n), 2)
     psi_direct = np.asarray(vs(np.concatenate([s_old, s_new, s_conn])))
 
     psi_old, internal = vs.init_internal(_shard(s_old))
@@ -509,6 +648,66 @@ def test_ref_paths_match_call(x64):
         _shard(s_conn), _shard(s_old), {"nflips": 1}, _shard(idx_segment), internal
     )
     np.testing.assert_allclose(np.asarray(psi_conn), psi_direct[2 * n :])
+
+
+class _RecordingRef(_ExpLinearRef):
+    """An `_ExpLinearRef` recording how many configurations a device evaluates at once."""
+
+    sizes: list = eqx.field(static=True, default_factory=list)
+
+    def _record(self, s):
+        def record(s):
+            self.sizes.append(len(s))
+            return s
+
+        return jax.pure_callback(record, s, s, vmap_method="expand_dims")
+
+    def __call__(self, s):
+        return super().__call__(self._record(s))
+
+    def init_internal(self, s):
+        return super().init_internal(self._record(s))
+
+    def ref_forward(self, s, *args, **kwargs):
+        return super().ref_forward(self._record(s), *args, **kwargs)
+
+
+def test_max_parallel_sets_the_chunk_of_every_pass():
+    # The 8 samples of a device are evaluated in the chunks of `max_parallel`: the
+    # forward chunk of 6 in `fast_forward`, and padded to full chunks in `__call__` and
+    # `segment_ref_forward`, so that they don't re-jit for another number of samples,
+    # the backward chunk of 4 in `jacobian`, and the ref chunk of 3 in `init_internal`
+    # and `ref_forward`.
+    model = _RecordingRef(_ref_model().w)
+    vs = Variational(model, max_parallel=(6, 4, 3))
+    s = _shard(_spins(8 * NDEV))
+    idx = _shard(np.arange(8 * NDEV))
+    mode = {"nflips": 4}
+
+    def sizes(fn, *args):
+        model.sizes.clear()
+        out = jax.block_until_ready(fn(*args))
+        return set(model.sizes), out
+
+    assert sizes(vs.fast_forward, s)[0] == {6, 2}
+    assert sizes(vs, s)[0] == sizes(vs, s[: 2 * NDEV])[0] == {6}
+    assert sizes(vs.jacobian, s)[0] == {4}
+    init_sizes, (_, internal) = sizes(vs.init_internal, s)
+    assert init_sizes == {3, 2}
+    assert sizes(vs.ref_forward, s, s, mode, internal)[0] == {3, 2}
+    assert sizes(vs.segment_ref_forward, s, s, mode, idx, internal)[0] == {6}
+
+
+@pytest.mark.skipif(NDEV == 1, reason="no communication on a single device")
+def test_segment_ref_forward_keeps_internal_on_its_device():
+    # s_old and internal, e.g. an inverse matrix per sample, are only read on the device
+    # holding them instead of being gathered on every device.
+    vs = Variational(_ref_model())
+    s, idx = _shard(_spins(2 * NDEV)), _shard(np.arange(2 * NDEV))
+    _, internal = vs.init_internal(s)
+    args = vs.model, s, s, {"nflips": 0}, idx, internal
+    hlo = vs._batch_segment_ref_forward.lower(*args).compile().as_text()
+    assert not re.search(r"\s(all-\w+|collective-\w+)\(", hlo)
 
 
 def test_ref_misuse_raises(x64):

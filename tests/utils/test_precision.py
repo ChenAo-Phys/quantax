@@ -1,6 +1,6 @@
 import jax
 import jax.numpy as jnp
-from quantax.utils import precision_context, is_low_precision
+from quantax.utils import precision_context, is_low_precision, double_precision
 
 
 def test_precision_context(x64):
@@ -44,3 +44,12 @@ def test_is_low_precision(monkeypatch):
                 is_low = backend == "gpu" and precision in reduced
                 assert is_low_precision(jnp.float32) == is_low
                 assert is_low_precision(jnp.complex64) == is_low
+
+
+def test_double_precision():
+    # complex128 for complex dtypes and float64 for real ones, also with x64 disabled
+    for dtype in (jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64):
+        assert double_precision(dtype) == jnp.float64
+    for dtype in (jnp.complex64, jnp.complex128):
+        assert double_precision(dtype) == jnp.complex128
+    assert double_precision(jnp.zeros(2, jnp.complex64).dtype) == jnp.complex128

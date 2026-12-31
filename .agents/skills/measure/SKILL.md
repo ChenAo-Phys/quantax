@@ -52,8 +52,8 @@ runs.
 - Weight before binning. `Oloc` returns the raw local estimator, while
   `expectation` weights it by `samples.r` (mean 1 per sweep). `r != 1` for
   `reweight != 2`, and at rounding level whenever `psi` is recomputed after
-  sampling (fast local updates, or low precision with the chunk above the
-  per-device sample count). Bin the centered
+  sampling (fast local updates, or low precision with a chunk that doesn't
+  divide the per-device sample count). Bin the centered
   `z = r * (Oloc - O0)` with `O0` the first-sweep estimate, so
   `<O> = O0 + <z>` (`BinningAccumulator.add(Oloc, r)` does this). Binning
   `r * Oloc` adds `<O>^2 Var(r)`, which can dominate the error of the extensive
@@ -86,15 +86,16 @@ see the ordering note below. In a diagonal-only measurement, avoid it by setting
 `samples.psi = sampler._psi` and calling `samples.update_r()`. Never do this
 when off-diagonal operators follow on the same samples: the sampler drops `psi`
 when its forward can differ materially from the padded `state(s)` forward (local
-updates, or low precision with a chunk above the per-device sample count), and
-`Oloc` would divide numerators from `state(s_conn)` by it, biasing the result.
+updates, or low precision with a chunk that doesn't divide the per-device sample
+count), and `Oloc` would divide numerators from `state(s_conn)` by it, biasing
+the result.
 Measure those first instead; any `psi` you attach yourself must come from
 `state(s)`.
 
 **Off-diagonal**: `Oloc` needs forward passes on all connected configurations
 `s'` — this dominates the measurement cost. To keep it cheap:
 
-- Set `max_parallel` in `Variational`. It is a per-device chunk of *input*
+- Set `max_parallel` in `Variational` (default 8192). It is a per-device chunk of *input*
   configurations: under `symm=`, every forward evaluates chunk x `symm.nsymm`
   images, so budget memory for that and never multiply the chunk by `nsymm`.
   Sampling never pads a batch below the chunk, but every `Oloc` call rounds its
@@ -141,8 +142,8 @@ Measure those first instead; any `psi` you attach yourself must come from
   Cross-check a few columns against per-term `Oloc` on the first sweep, as
   [scripts/measure_binning.py](scripts/measure_binning.py) does.
 - Metropolis samples carry the sweep `psi` and `r`, except for states with fast
-  local updates, or in low precision (TF32 / half) when the forward chunk exceeds
-  the per-device sample count. A missing `psi(s)` is computed inside the
+  local updates, or in low precision (TF32 / half) when the forward chunk doesn't
+  divide the per-device sample count. A missing `psi(s)` is computed inside the
   connected-config forward pass of the first `Oloc` call and written into the
   samples in place together with `r`, so every later `Oloc` call on the same
   samples reuses it. Don't precompute it when an `Oloc` call comes first (packed

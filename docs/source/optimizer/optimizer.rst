@@ -57,6 +57,13 @@ Update strategies
 Solvers
 --------------------------------
 
+.. autosummary::
+    :nosignatures:
+    :toctree:
+
+    Solver
+    SOLVER_TYPE
+
 Iterative solvers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -64,9 +71,10 @@ Iterative solvers
     :nosignatures:
     :toctree:
 
-    lstsq_cg
-    minnorm_cg
+    lsqr
     lsmr
+    block_lsqr
+    block_lsmr
 
 Non-iterative solvers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -3,4 +3,9 @@
 
 .. currentmodule:: quantax.optimizer
 
-.. autofunction:: pinvh_solve
+.. autoclass:: pinvh_solve()
+   :show-inheritance:
+   :members:
+   :inherited-members:
+
+   .. automethod:: __init__

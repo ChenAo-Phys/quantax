@@ -76,7 +76,7 @@ from $|\psi|^2$ (`reweight=2`); otherwise also set `prob` and call
   Characters are ignored — the diagnostic assumes the trivial sector.
 - With these boundaries $g'$ inverts only the permutation of $T$, not the
   operator: $U_{g'}U_T$ multiplies every occupied mode by a sign
-  (`_perm_sign[g'] * _perm_sign[g][perm[g]]`) instead of being the identity,
+  (`_perm_sign[g] * _perm_sign[g'][perm[g]]`) instead of being the identity,
   $T^L = (-1)^N$. Multiply the $g'$ column by this product to get $T^{-1}$, as
   `get_overlap` does; without it $O_T$ turns negative for an odd number of
   fermions. For the same reason an exactly enforced translation then has the

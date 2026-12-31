@@ -9,9 +9,7 @@ import numpy as np
 class DataTracer:
     """
     Keeps track of a scalar time series, typically an observable (e.g. energy)
-    recorded once per optimization or time-evolution step.
-
-    The data points are stored in a growing list and exposed as numpy arrays
+    recorded once per optimization or time-evolution step. It's exposed as numpy arrays
     through :attr:`data` and :attr:`time`.
     """
 
@@ -34,8 +32,7 @@ class DataTracer:
         Append a new data point.
 
         :param data:
-            The data to be appended, expected to be a scalar. ``None`` is
-            ignored, so optional quantities can be appended unconditionally.
+            The scalar to be appended. ``None`` is ignored.
 
         :param time:
             The time of the data point, default to be incremental by 1 in each

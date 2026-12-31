@@ -33,4 +33,5 @@ from .fermion import (
     permute_sign,
     fermion_inverse_sign,
     fermion_reorder_sign,
+    ordering_sign,
 )

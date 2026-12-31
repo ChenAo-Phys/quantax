@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import pytest
 import jax
 import quantax as qtx
@@ -59,6 +60,21 @@ def x64():
     """
     with jax.enable_x64():
         yield
+
+
+@pytest.fixture
+def set_memory_limit(monkeypatch):
+    """
+    Function that sets the memory limit in bytes reported by the local devices, None
+    for an unknown limit as on CPU. It decides how `to_columns` reshards a matrix.
+    """
+
+    def set_limit(limit):
+        stats = None if limit is None else {"bytes_limit": limit}
+        device = SimpleNamespace(memory_stats=lambda: stats)
+        monkeypatch.setattr(jax, "local_devices", lambda: [device])
+
+    return set_limit
 
 
 @pytest.fixture

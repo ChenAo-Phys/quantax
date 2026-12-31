@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from numpy.typing import NDArray
 from jax.typing import ArrayLike
 import copy
-from functools import partial
+from functools import partial, lru_cache
 from warnings import warn
 import numpy as np
 import scipy
@@ -150,6 +150,14 @@ def _apply_off_diag(
     return out
 
 
+@eqx.filter_jit
+def _apply_diag_and_off_diag(
+    s: jax.Array, jax_op_list: list[tuple[dict[str, Any], tuple[OpTermJAX, ...]]]
+) -> tuple[jax.Array, list[tuple[dict[str, Any], jax.Array, jax.Array]]]:
+    # both parts of the operator in one compiled call
+    return _apply_diag(s, jax_op_list), _apply_off_diag(s, jax_op_list)
+
+
 def _check_psi(psi: PsiArray, psi_accurate: PsiArray) -> None:
     diff1 = jnp.asarray(psi - psi_accurate)
     cond1 = jnp.abs(diff1) < 1e-8
@@ -165,16 +173,11 @@ def _check_psi(psi: PsiArray, psi_accurate: PsiArray) -> None:
         )
 
 
-@partial(jax.jit, static_argnums=(0, 1, 2))
-def _init_Olocx(shape, dtype, sharding) -> jax.Array:
-    dtype = jax.dtypes.canonicalize_dtype(dtype)
-    return jax.lax.with_sharding_constraint(jnp.zeros(shape, dtype), sharding)
-
-
-@eqx.filter_jit
+@lru_cache
 def _chunk_and_ref(
-    state: State, off_diags: list[tuple[dict[str, Any], jax.Array, jax.Array]]
+    state: State, update_modes: tuple[tuple[str, ...], ...]
 ) -> tuple[int | None, int | None, list[bool], bool]:
+    # cached, so that a state and an operator are only warned once
     forward_chunk = getattr(state, "forward_chunk", None)
     ref_chunk = getattr(state, "ref_chunk", None)
     if (
@@ -185,11 +188,10 @@ def _chunk_and_ref(
         raise ValueError("Unsupported chunk size: forward_chunk < ref_chunk.")
 
     if state.use_ref:
-        update_modes = [item[0] for item in off_diags]
         required_modes = state.required_update_modes
         use_ref = []
         for update_mode in update_modes:
-            if not all(mode in update_mode.keys() for mode in required_modes):
+            if not all(mode in update_mode for mode in required_modes):
                 if jax.process_index() == 0:
                     warn(
                         f"The update mode {required_modes} required by the state are "
@@ -200,7 +202,7 @@ def _chunk_and_ref(
             else:
                 use_ref.append(True)
     else:
-        use_ref = [False] * len(off_diags)
+        use_ref = [False] * len(update_modes)
 
     any_use_ref = any(use_ref)
     if not any_use_ref:
@@ -256,16 +258,27 @@ def _get_conn(
 
 
 @jax.jit
-def _get_Olocx(
-    psi: PsiArray, segment: jax.Array, psi_conn: PsiArray, H_conn: jax.Array
-) -> jax.Array:
+def _add_Olocx(
+    Oloc: jax.Array,
+    psi: PsiArray | None,
+    segment: jax.Array,
+    psi_conn: PsiArray,
+    H_conn: jax.Array,
+) -> tuple[jax.Array, PsiArray | None]:
+    # Oloc with the terms of the connected configurations added. A missing psi is
+    # read from the last entries of psi_conn on each device and returned.
     ndevices = jax.device_count()
-    psi = psi.reshape(ndevices, -1)
+    num_seg = Oloc.shape[0] // ndevices
     psi_conn = psi_conn.reshape(ndevices, -1)
+    if psi is None:
+        psi = psi_conn[:, -num_seg:]
+        psi_out = psi.flatten()
+    else:
+        psi = psi.reshape(ndevices, -1)
+        psi_out = None
     H_conn = H_conn.reshape(ndevices, -1)
     segment = segment.reshape(ndevices, -1)
-    segment -= jnp.arange(ndevices)[:, None] * psi.shape[1]
-    num_seg = psi.shape[1]
+    segment -= jnp.arange(ndevices)[:, None] * num_seg
 
     @jax.vmap
     def fn(psi, segment, psi_conn, H_conn):
@@ -274,15 +287,7 @@ def _get_Olocx(
         return Olocx
 
     Olocx = fn(psi, segment, psi_conn, H_conn)
-    return Olocx.flatten()
-
-
-@partial(jax.jit, static_argnums=1)
-def _stripe_psi(psi_conn: PsiArray, nsamples: int) -> PsiArray:
-    ndevices = jax.device_count()
-    psi_conn = psi_conn.reshape(ndevices, -1)
-    psi = psi_conn[:, -nsamples // ndevices :]
-    return psi.flatten()
+    return Oloc + Olocx.flatten(), psi_out
 
 
 def _Oloc(
@@ -293,8 +298,7 @@ def _Oloc(
     if not isinstance(samples, Samples):
         samples = Samples(to_distributed_array(samples))
 
-    Oloc = _apply_diag(samples.spins, jax_op_list)
-    off_diags = _apply_off_diag(samples.spins, jax_op_list)
+    Oloc, off_diags = _apply_diag_and_off_diag(samples.spins, jax_op_list)
     if len(off_diags) == 0:
         if samples.psi is None and samples.prob is not None:
             # psi is not obtained from connected configurations of a diagonal
@@ -303,16 +307,16 @@ def _Oloc(
         samples.update_r()
         return Oloc
 
-    forward_chunk, ref_chunk, use_ref, any_use_ref = _chunk_and_ref(state, off_diags)
+    update_modes = tuple(tuple(update_mode) for update_mode, _, _ in off_diags)
+    forward_chunk, ref_chunk, use_ref, any_use_ref = _chunk_and_ref(state, update_modes)
     spins, psi, internal = samples.spins, samples.psi, samples.state_internal
     fill_psi = psi is None
     # a given psi without internals is replaced by that of init_internal
     check_psi = any_use_ref and internal is None and psi is not None
 
-    def get_Olocx_terms(s, psi, internal, off_diags):
+    def add_Olocx_terms(s, psi, internal, off_diags, Oloc):
         if any_use_ref and (internal is None or psi is None):
             psi, internal = state.init_internal(s)
-        Olocx = _init_Olocx(s.shape[:1], get_default_dtype(), s.sharding)
 
         for is_using_ref, (update_mode, s_conn, H_conn) in zip(use_ref, off_diags):
             psi_needed = psi is None
@@ -330,21 +334,20 @@ def _Oloc(
             else:
                 psi_conn = state(s_conn)
 
+            Oloc, psi_new = _add_Olocx(Oloc, psi, segment, psi_conn, H_conn)
             if psi_needed:
-                psi = _stripe_psi(psi_conn, s.shape[0])
+                psi = psi_new
 
-            Olocx += _get_Olocx(psi, segment, psi_conn, H_conn)
+        # only return the filled or checked psi, so that chunk_map doesn't reassemble
+        # a given one
+        return Oloc, (psi if fill_psi or check_psi else None)
 
-        # only return the filled or checked psi, so that chunk_map doesn't re-stack
-        return Olocx, (psi if fill_psi or check_psi else None)
-
-    get_Olocx_terms = chunk_map(get_Olocx_terms, chunk_size=ref_chunk)
-    Olocx, psi_out = get_Olocx_terms(spins, psi, internal, off_diags)
-    Oloc += Olocx
+    add_Olocx_terms = chunk_map(add_Olocx_terms, chunk_size=ref_chunk)
+    Oloc, psi_out = add_Olocx_terms(spins, psi, internal, off_diags, Oloc)
     if fill_psi:
         samples.psi = psi_out
     elif psi is not None and psi_out is not None:
-        # checked after chunk_map, which trims the zero padding of the last chunk
+        # checked after chunk_map, in one warning for all the chunks
         _check_psi(psi, psi_out)
     samples.update_r()
     return Oloc
@@ -707,7 +710,7 @@ class Operator:
         if isinstance(other, (int, float, complex)):
             if not np.isclose(other, 0.0):
                 raise ValueError("Constant shift is not implemented for Operator.")
-            return self
+            return Operator(copy.deepcopy(self.op_list))
 
         elif isinstance(other, Operator):
             op_list = copy.deepcopy(self.op_list)
@@ -757,7 +760,7 @@ class Operator:
         if isinstance(other, (int, float, complex)):
             if not np.isclose(other, 0.0):
                 raise ValueError("Constant shift is not implemented for Operator.")
-            return self
+            return Operator(copy.deepcopy(self.op_list))
         if isinstance(other, Operator):
             return self + (-other)
         return NotImplemented
@@ -847,10 +850,9 @@ class Operator:
 
         :param samples:
             A batch of samples :math:`s`. A missing ``psi`` of
-            `~quantax.sampler.Samples` is filled in place, usually by the forward pass
-            of the connected configurations, and evaluated directly for a diagonal
-            operator only if it's required by ``prob``. The reweighting factor ``r``
-            is then updated by `~quantax.sampler.Samples.update_r`.
+            `~quantax.sampler.Samples` is filled in place, for a diagonal operator only
+            if ``prob`` is given. The reweighting factor ``r`` is then updated by
+            `~quantax.sampler.Samples.update_r`.
 
         :return:
             A 1D jax array :math:`O_\mathrm{loc}(s)`

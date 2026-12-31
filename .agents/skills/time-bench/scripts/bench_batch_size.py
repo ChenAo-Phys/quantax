@@ -62,7 +62,8 @@ def bench(fn, batch_sizes):
 
 
 model = qtx.model.ResConv(nblocks=8, channels=32, kernel_size=3)
-state = qtx.state.Variational(model)
+# no chunks, so that every batch is evaluated at once
+state = qtx.state.Variational(model, max_parallel=None)
 del model
 fn, batch_sizes = {
     "forward": (state, FORWARD_BATCHES),

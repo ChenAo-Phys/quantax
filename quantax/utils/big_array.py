@@ -4,21 +4,14 @@ Numerically stable array representation for neural quantum states.
 Wavefunction amplitudes in many-body systems easily over- or underflow the
 floating-point range, so this module provides the PyTree array type
 :class:`LogArray`, which stores
-:math:`\text{value} = \text{sign} \cdot \exp(\text{logabs})`, where ``sign`` is a
-unit :math:`\pm 1` (or complex phase) and ``logabs`` is the real log-magnitude.
-Zero is encoded as ``sign=0, logabs=-inf``.
-
-It supports the common arithmetic, reduction, and reshaping operations while
-keeping the computation in the stable representation, and converts to a dense JAX
-array via ``arr.value()`` or ``jnp.asarray(arr)``. See the warning on the class for
-caveats about JAX's partial support for custom arrays.
+:math:`\text{value} = \text{sign} \cdot \exp(\text{logabs})`.
 
 :data:`PsiArray` is the union of :class:`LogArray` with plain numpy / JAX arrays,
 used throughout Quantax as the wavefunction-amplitude type.
 """
 
 from __future__ import annotations
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import ClassVar
 from dataclasses import dataclass
 from numpy.typing import ArrayLike, NDArray
@@ -32,12 +25,9 @@ from jax.tree_util import register_pytree_node_class
 
 @jax.custom_jvp
 def _phase(x: Array) -> Array:
-    r"""
-    Unit phase :math:`x / |x|` (with ``0`` mapped to ``0``), equal to
-    :func:`jax.numpy.sign` for real ``x``. For complex ``x`` the gradient is
-    correct: ``jnp.sign`` has a *zero* JVP for complex inputs, which silently
-    discards the phase gradient of complex wavefunctions. The gradient is zero for
-    real ``x`` and at the origin.
+    """
+    Unit phase :math:`x / |x|` with ``0`` mapped to ``0``, with the gradient that
+    `jax.numpy.sign` lacks for complex ``x`` before JAX 0.12.
     """
     if not jnp.iscomplexobj(x):
         return jnp.sign(x)
@@ -53,10 +43,11 @@ def _phase_jvp(primals: tuple[Array], tangents: tuple[Array]) -> tuple[Array, Ar
         return jnp.sign(x), zeros
 
     absx = jnp.abs(x)
-    p = jnp.where(absx == 0, zeros, x / absx)
-    # d(x/|x|) = dx/|x| - x Re(conj(x) dx) / |x|^3
     safe = jnp.where(absx == 0, 1, absx)
-    d = dx / safe - x * jnp.real(jnp.conj(x) * dx) / safe**3
+    p = x / safe
+    # d(x/|x|) = (dx - p Re(conj(p) dx)) / |x| with p = x/|x|, without powers of |x|
+    # that overflow
+    d = (dx - p * jnp.real(jnp.conj(p) * dx)) / safe
     dp = jnp.where(absx == 0, zeros, d)
     return p, dp
 
@@ -78,12 +69,10 @@ def _get_reduction_size(
 def _exp_shifted(logabs: Array, logmax: Array) -> Array:
     r"""
     :math:`\exp(\text{logabs} - \text{logmax})` for ``logabs <= logmax``, with ``1``
-    where ``logabs == logmax == +-inf`` instead of ``exp(nan)``.
-
-    ``logmax`` must be a ``stop_gradient`` constant, so that the derivative of a sum
-    :math:`\sum_i \text{sign}_i \exp(\text{logabs}_i - \text{logmax})` is exact,
-    including at ties of the maximum.
+    where both are the same infinity. ``logmax`` must be a ``stop_gradient`` constant.
     """
+    # With a constant logmax, the derivative of a sum of sign * exp(logabs - logmax) is
+    # exact, also at ties of the maximum.
     tie_inf = jnp.isinf(logabs) & (logabs == logmax)
     return jnp.exp(jnp.where(tie_inf, 0.0, logabs - logmax))
 
@@ -196,6 +185,11 @@ class LogArray:
                 f"got {sign_sharding} and {logabs_sharding}"
             )
         return self.sign.sharding
+
+    def __iter__(self) -> Iterator[LogArray]:
+        # Python otherwise iterates by `__getitem__` until an IndexError, which JAX
+        # doesn't raise
+        return (self[i] for i in range(self.shape[0]))
 
     def value(self) -> Array:
         """Materialize the dense array value."""

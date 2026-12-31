@@ -46,14 +46,12 @@ class Sites:
             its name as a string (e.g. ``"spinful_fermion"``).
 
         :param Nparticles:
-            The number of particles in the system.
-            If unspecified, the particle number is non-conserved, except spin systems
-            which default to ``Nsites`` (i.e. no magnetization conservation, since the
-            total spin count is always ``Nsites``).
-            If specified, use an int for the total particle number, or a tuple
-            ``(n_up, n_dn)`` for the number of spin-up and spin-down particles. For spin
-            systems the total is always ``Nsites``, so a magnetization sector must be
-            fixed with a tuple ``(n_up, n_dn)`` summing to ``Nsites`` rather than an int.
+            The number of particles in the system, an int for the total particle number
+            or a tuple ``(n_up, n_dn)`` for the numbers of spin-up and spin-down
+            particles. If unspecified, the particle number is not conserved.
+            For spin systems, the total is always ``Nsites``, which is the default and
+            means no magnetization conservation. A magnetization sector must be fixed
+            with a tuple ``(n_up, n_dn)`` summing to ``Nsites``.
 
         :param double_occ:
             Whether double occupancy is allowed. Default to True for spinful fermions and
@@ -330,7 +328,7 @@ class Sites:
 
     def _compute_neighbor(self, max_neighbor: int = 1) -> None:
         """
-        Calculates all n'th-nearest neighbor with n < max_neighbor.
+        Calculates all n'th-nearest neighbor with n <= max_neighbor.
         Non-existing neighbors are stored as empty arrays.
         """
         tol = 1e-6
@@ -380,13 +378,12 @@ class Sites:
             A matplotlib figure containing the geometrical plot of sites.
         """
         import matplotlib.pyplot as plt
-        from mpl_toolkits.mplot3d import Axes3D
 
         if self.ndim > 3:
             raise NotImplementedError("'Sites' can only plot for dimension <= 3.")
 
         fig = plt.figure(figsize=figsize)
-        axes = fig.add_subplot() if self.ndim < 3 else Axes3D(fig)
+        axes = fig.add_subplot(projection="3d" if self.ndim == 3 else None)
         axes.set_aspect("equal")
         figsize = fig.get_size_inches()
 
@@ -413,7 +410,7 @@ class Sites:
 
         # neighbor bonds
         # neighbors connected through boundary conditions are not shown
-        neighbors = self.get_neighbor(neighbor_bonds)
+        neighbors = [] if neighbor_bonds == 0 else self.get_neighbor(neighbor_bonds)
         if isinstance(neighbors, np.ndarray):
             neighbors_list = [neighbors]
         else:

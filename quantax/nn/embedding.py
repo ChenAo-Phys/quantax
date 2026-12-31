@@ -47,8 +47,7 @@ class Embedding(eqx.Module):
 
     The positional encoding ``PE`` holds one embedding table per position in the
     sublattice, tiled over the spatial grid ``lattice.shape[1:]``. Each unit cell's
-    state (see `input_to_index`) selects an entry from the table at its position,
-    so the output is fully indexed from ``PE``.
+    state (see `input_to_index`) selects an entry from the table at its position.
     """
 
     d: int

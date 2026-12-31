@@ -6,31 +6,20 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from ..global_defs import PARTICLE_TYPE, get_sites, get_default_dtype, is_default_cpl
-from ..utils import PsiArray, array_set, where
+from ..utils import PsiArray, where
 
 
-def _closure_sign(g: NDArray, gs: NDArray, nperms: int) -> int:
+def _closure_sign(closing: jax.Array) -> int:
     """
-    Sign of g^n on the Fock states, for a generator g of order n = nperms with signs
-    gs: -1, e.g. for an odd number of fermions translated around an anti-periodic
-    boundary, and 1 otherwise. The eigenvalues of g are the n-th roots of this sign.
+    Sign (1 or -1) of g^n on the Fock states, for a generator g of order n whose
+    power g^n is the identity permutation with the signs ``closing``.
     """
     sites = get_sites()
-    if not sites.is_fermion:
-        return 1  # signs are unused for spins
-
-    # g^n = (-1)^Ntotal if Ntotal is fixed and every mode has the sign -1 (`closing`
-    # below), and is taken as 1 otherwise.
-    if sites.Ntotal is None or sites.Ntotal % 2 == 0 or np.all(gs == 1):
-        return 1
-
-    # sign of g^n on each mode: the product of the signs along its orbit
-    closing = np.ones_like(gs)
-    orbit = np.arange(gs.size)
-    for _ in range(nperms):
-        closing = closing * gs[orbit]
-        orbit = g[orbit]
-    return -1 if np.all(closing == -1) else 1
+    # g^n = (-1)^Ntotal if Ntotal is fixed and every mode has the sign -1, and is
+    # taken as 1 otherwise. Signs are unused for spins.
+    if sites.is_fermion and sites.Ntotal is not None and sites.Ntotal % 2 == 1:
+        return -1 if bool(jnp.all(closing == -1)) else 1
+    return 1
 
 
 def _get_perm(
@@ -55,13 +44,15 @@ def _get_perm(
     for g_np, sec, gs_np, g_conj in generators:
         g = jnp.asarray(g_np, dtype=jnp.uint16)
         gs = jnp.asarray(gs_np, dtype=jnp.int8)
+        # the powers of g until g^n is the identity permutation, whose signs are
+        # the products of the signs along the orbits
         new_perm = [s0]
         new_sign = [sign0]
-        s_perm = g
+        s_perm, s_sign = g, gs
         while not jnp.array_equal(s0, s_perm):
             new_perm.append(s_perm)
-            new_sign.append(new_sign[-1][g] * gs)
-            s_perm = s_perm[g]
+            new_sign.append(s_sign)
+            s_perm, s_sign = s_perm[g], s_sign[g] * gs
         new_perm = jnp.stack(new_perm, axis=0)
         new_sign = jnp.stack(new_sign, axis=0)
         nperms = new_perm.shape[0]
@@ -77,7 +68,7 @@ def _get_perm(
         # The character of g is exp(-i pi m / n) with m = 2 sec, shifted to
         # m = 2 sec + 1 by g^n = -1, e.g. for an odd number of fermions with
         # anti-periodic boundaries.
-        sign = _closure_sign(g_np, gs_np, nperms)
+        sign = _closure_sign(s_sign)
         m = 2 * sec if sign == 1 else 2 * sec + 1
         if g_conj and m % nperms != 0:
             # an eigenstate of g K has the eigenvalue 1 of (g K)^2
@@ -100,12 +91,7 @@ def _get_perm(
         new_character = np.power(chi, np.arange(nperms))
         new_character = jnp.asarray(new_character, dtype=get_default_dtype())
 
-        # scatter each generator's signs before combining (re-scattering the
-        # accumulated signs would reorder earlier generators twice)
-        new_perm_sign = jax.vmap(array_set)(new_sign, new_perm, new_sign)
-        perm_sign = _combine_perm_sign(perm, perm_sign, new_perm_sign)
-
-        perm = perm[:, new_perm].reshape(-1, Nmodes)
+        perm, perm_sign = _combine_perm(perm, perm_sign, new_perm, new_sign)
         character = _combine_character(character, perm_conj, new_character)
         # the power k of a generator with the complex conjugation has it for odd k
         new_conj = g_conj & (np.arange(nperms) % 2 == 1)
@@ -119,10 +105,9 @@ def _combine_character(
 ) -> jax.Array:
     """
     Characters of the products of the group elements with ``character`` and
-    ``perm_conj``, followed by the ones with ``new_character``. The product of two
-    projectors has the coefficients ``chi_i K chi_j = chi_i conj(chi_j) K``, where
-    the element i is followed by the complex conjugation K.
+    ``perm_conj``, followed by the ones with ``new_character``.
     """
+    # chi_i K chi_j = chi_i conj(chi_j) K if the element i has the conjugation K
     if np.any(perm_conj):
         new_character = jnp.where(
             perm_conj[:, None], new_character.conj(), new_character
@@ -130,26 +115,25 @@ def _combine_character(
     return (character[:, None] * new_character).flatten()
 
 
-def _combine_perm_sign(
-    perm: jax.Array, perm_sign: jax.Array, new_perm_sign: jax.Array
-) -> jax.Array:
+def _combine_perm(
+    perm: jax.Array, perm_sign: jax.Array, new_perm: jax.Array, new_sign: jax.Array
+) -> tuple[jax.Array, jax.Array]:
     """
-    Signs of the permutations ``perm[:, new_perm]``, which apply ``new_perm`` followed
-    by ``perm``. The signs of a permutation are stored on the final sites of the
-    modes, so a mode moved by ``perm`` to the site ``i`` has received its sign of
-    ``new_perm`` on the site ``argsort(perm)[i]``.
+    Permutations and signs of the products of the group elements, which apply an
+    element q of ``new_perm`` followed by an element p of ``perm``.
     """
-    new_perm_sign = new_perm_sign[:, jnp.argsort(perm, axis=1)]
-    perm_sign = perm_sign[:, None, :] * jnp.swapaxes(new_perm_sign, 0, 1)
-    return perm_sign.reshape(-1, perm.shape[1])
+    # The product maps c_i^dag to new_sign[i] * perm_sign[q(i)] c_p(q(i))^dag, so the
+    # signs are gathered by q like the permutations.
+    Nmodes = perm.shape[1]
+    perm_sign = (perm_sign[:, new_perm] * new_sign).reshape(-1, Nmodes)
+    perm = perm[:, new_perm].reshape(-1, Nmodes)
+    return perm, perm_sign
 
 
 def _inversion_parity(perm: jax.Array) -> jax.Array:
-    """Parity (0/1) of the inversions in ``perm``, via cycle decomposition.
-
-    Uses O(N) memory instead of an O(N^2) comparison matrix. Equal to the
-    parity of the permutation, computed as ``(n - #cycles) % 2``.
-    """
+    """Parity (0/1) of the inversions in ``perm``."""
+    # Equal to the parity (n - #cycles) % 2 of the permutation, which needs O(N) memory
+    # instead of an O(N^2) comparison matrix.
     n = perm.shape[0]
     if n < 2:
         return jnp.zeros((), dtype=jnp.int32)
@@ -171,8 +155,13 @@ def _inversion_parity(perm: jax.Array) -> jax.Array:
 def _permutation_sign(
     spins: jax.Array, perm: jax.Array, perm_sign: jax.Array
 ) -> jax.Array:
-    """Compute the permutation sign. This function will be slow if Nparticles is None"""
+    """Compute the permutation sign of each group element."""
     perm = jnp.argsort(perm)  # invert permutation
+
+    # The inverse of g maps c_j^dag to perm_sign[perm[j]] c_perm[j]^dag. These signs
+    # don't depend on the configuration and are computed once for a batch of them.
+    additional_sign = jnp.sum((spins > 0) & (perm_sign[perm] < 0))
+    perm_sign = jnp.where(additional_sign % 2 == 0, 1, -1).astype(perm_sign.dtype)
 
     Ntotal = get_sites().Ntotal
     if Ntotal is None:
@@ -185,9 +174,6 @@ def _permutation_sign(
         perm = perm[indices]
 
     sign = jnp.where(_inversion_parity(perm), -1, 1)
-
-    additional_sign = jnp.sum((spins > 0) & (perm_sign < 0))
-    perm_sign = jnp.where(additional_sign % 2 == 0, 1, -1).astype(perm_sign.dtype)
     return sign * perm_sign
 
 
@@ -227,7 +213,8 @@ class Symmetry:
             The additional signs of the permutations, in the shape of ``perm`` and
             default to 1. They are usually caused by the anti-periodic boundary
             condition. The group element :math:`g` maps the creation operator
-            :math:`c_i^\dagger` to ``perm_sign[g(i)]`` :math:`c_{g(i)}^\dagger`.
+            :math:`c_i^\dagger` to ``perm_sign[i]`` :math:`c_{g(i)}^\dagger`, as the
+            ``generator_sign`` of `~quantax.symmetry.Symmetry.from_generator`.
 
         :param Z2_inversion:
             The Z2 inversion symmetry. It represents the spin flip in spin-1/2 systems,
@@ -330,10 +317,8 @@ class Symmetry:
 
     def _check_conj_sector(self) -> None:
         """
-        An eigenstate of an anti-unitary group element a has complex-conjugate
-        eigenvalues of g and a g a^-1 for every unitary group element g. As the
-        characters of the unitary elements are a group representation, it is enough
-        to check one a.
+        Raise an error if the characters are incompatible with the anti-unitary group
+        elements.
         """
         error = ValueError(
             "The sector is incompatible with the complex conjugation: an anti-unitary "
@@ -349,6 +334,8 @@ class Symmetry:
         perm = np.asarray(self._perm)
         character = np.asarray(self._character)
         unitary = np.flatnonzero(~self._perm_conj)
+        # one a is enough, as the characters of the unitary elements are a group
+        # representation
         a = perm[np.flatnonzero(self._perm_conj)[0]]
         conjugated = a[perm[unitary][:, np.argsort(a)]]  # a g a^-1
         index = {perm[i].tobytes(): i for i in unitary[::-1]}
@@ -408,8 +395,7 @@ class Symmetry:
             Whether each generator is followed by the complex conjugation :math:`K`
             of the wave function in the computational basis, default to False. Such
             a generator :math:`g K` is anti-unitary, and so are its odd powers. It
-            should have an even periodicity and a real character, as an eigenstate
-            of :math:`g K` has the eigenvalue 1 of :math:`(g K)^2`.
+            should have an even periodicity and a real character.
 
         :param Z2_conj:
             Whether the Z2 inversion is followed by the complex conjugation, which
@@ -529,11 +515,9 @@ class Symmetry:
         The `QuSpin basis <https://quspin.github.io/QuSpin/basis.html>`_
         corresponding to the symmetry.
 
-        The basis needs the generators of the symmetry, and QuSpin has no
-        anti-unitary symmetries. It is available for a symmetry made by
-        `~quantax.symmetry.Symmetry.from_generator` without the complex
-        conjugation, including the common symmetries and their products, but not
-        for a symmetry given by its group elements.
+        It is only available for a symmetry made by
+        `~quantax.symmetry.Symmetry.from_generator` without the complex conjugation,
+        like most common symmetries and their products.
         """
         if self._basis is not None:
             return self._basis
@@ -708,11 +692,12 @@ class Symmetry:
             especially if their generators don't commute. The two symmetries should
             only share the identity.
         """
-        perm = self._perm[:, other._perm].reshape(-1, self.Nmodes)
+        perm, perm_sign = _combine_perm(
+            self._perm, self._perm_sign, other._perm, other._perm_sign
+        )
         character = _combine_character(
             self._character, self._perm_conj, other._character
         )
-        perm_sign = _combine_perm_sign(self._perm, self._perm_sign, other._perm_sign)
         perm_conj = (self._perm_conj[:, None] ^ other._perm_conj[None, :]).flatten()
 
         if self.Z2_inversion == 0:

@@ -280,6 +280,15 @@ def test_isub_returns_self():
     assert np.allclose(dense(H), before - dense(sigma_z(0) @ sigma_z(1)))
 
 
+def test_adding_zero_copies():
+    # a sum starting from 0 doesn't change its first term
+    Chain(4, boundary=1)
+    op = sigma_z(0)
+    for total in (0 + op, op + 0, op - 0):
+        total += sigma_z(1)
+        assert len(op.op_list[0].strength) == 1
+
+
 # --- regressions for duplicate-term merging in __add__ / __iadd__ ---
 
 
@@ -552,9 +561,9 @@ def test_oloc_ref_forward_matches_dense():
     np.testing.assert_allclose(np.asarray(Oloc), Oloc_exact, rtol=1e-5, atol=1e-5)
 
 
-def test_oloc_chunked_ref_checks_only_real_samples():
-    # ref_chunk = 12 pads the 16 samples per device with zeros to 24. The psi of the
-    # padding rows must not be compared with init_internal, and the mismatches of all
+def test_oloc_chunked_ref_checks_all_chunks():
+    # ref_chunk = 12 splits the 16 samples per device into chunks of 12 and 4. The
+    # psi of every sample is compared with init_internal, and the mismatches of all
     # chunks are reported in a single warning.
     use_dtype(jnp.complex64)
     Chain(4, boundary=1)
@@ -602,28 +611,30 @@ class _SpinfulRefStub(_RefStub):
 
 
 def test_chunk_and_ref_falls_back_without_update_modes():
-    # Pins the internal contract of _chunk_and_ref, which returns
-    # (forward_chunk, ref_chunk, use_ref per group, any use_ref), so this test must
-    # be updated together with that helper.
+    # Pins the internal contract of _chunk_and_ref, which gets the update modes of
+    # the groups and returns (forward_chunk, ref_chunk, use_ref per group, any
+    # use_ref), so this test must be updated together with that helper.
     Chain(4, boundary=1)
     state = _RefStub(4, 2)
-    s_conn, H_conn = jnp.zeros((4, 1, 4)), jnp.zeros((4, 1))
-    ref = ({"nflips": 2}, s_conn, H_conn)
-    no_mode = ({}, s_conn, H_conn)
-    assert _chunk_and_ref(state, [ref]) == (4, 2, [True], True)
+    ref, no_mode = ("nflips",), ()
+    assert _chunk_and_ref(state, (ref,)) == (4, 2, [True], True)
     # equal chunks are the default of Variational(max_parallel=int)
-    assert _chunk_and_ref(_RefStub(2, 2), [ref]) == (2, 2, [True], True)
+    assert _chunk_and_ref(_RefStub(2, 2), (ref,)) == (2, 2, [True], True)
     # a group without the update mode required by the model is evaluated by the
     # direct forward pass
     with pytest.warns(UserWarning, match="Fall back to direct forward pass"):
-        assert _chunk_and_ref(state, [ref, no_mode]) == (4, 2, [True, False], True)
+        assert _chunk_and_ref(state, (ref, no_mode)) == (4, 2, [True, False], True)
+    # the same state and groups are only warned once
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _chunk_and_ref(state, (ref, no_mode)) == (4, 2, [True, False], True)
     # the samples are chunked by forward_chunk if no group uses the ref forward
     with pytest.warns(UserWarning, match="Fall back to direct forward pass"):
-        assert _chunk_and_ref(state, [no_mode]) == (4, 4, [False], False)
-    assert _chunk_and_ref(_DirectStub(4, 2), [ref]) == (4, 4, [False], False)
+        assert _chunk_and_ref(state, (no_mode,)) == (4, 4, [False], False)
+    assert _chunk_and_ref(_DirectStub(4, 2), (ref,)) == (4, 4, [False], False)
 
     with pytest.raises(ValueError, match="forward_chunk < ref_chunk"):
-        _chunk_and_ref(_RefStub(2, 4), [ref])
+        _chunk_and_ref(_RefStub(2, 4), (ref,))
 
 
 def test_oloc_groups_by_spin_resolved_update_modes():

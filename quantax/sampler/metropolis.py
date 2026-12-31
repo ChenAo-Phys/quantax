@@ -40,6 +40,9 @@ class Metropolis(Sampler):
     #: case every round is exactly one step per chain.
     _n_candidates: int | None = None
 
+    # Whether the proposals conserve the numbers of spin-up and spin-down particles
+    _conserves_sz: bool = True
+
     def __init__(
         self,
         state: State,
@@ -55,8 +58,7 @@ class Metropolis(Sampler):
 
         :param nsamples:
             Number of samples generated per iteration.
-            It should be a multiple of the total number of machines to allow samples
-            to be equally distributed on different machines.
+            It should be a multiple of the number of devices.
 
         :param reweight:
             The reweight factor n defining the sample probability :math:`|\psi|^n`,
@@ -82,6 +84,11 @@ class Metropolis(Sampler):
             raise ValueError(
                 f"Particle type {name} is not supported by {self.__class__.__name__}."
             )
+        if not self._conserves_sz and isinstance(get_sites().Nparticles, tuple):
+            raise ValueError(
+                f"{self.__class__.__name__} changes the numbers of spin-up and "
+                "spin-down particles, which are fixed by `Nparticles`."
+            )
 
         if thermal_steps is None:
             self._thermal_steps = 20 * self.Nmodes
@@ -106,16 +113,17 @@ class Metropolis(Sampler):
 
         # The psi of the sweep isn't returned for states with local updates, whose psi
         # is recomputed together with the internal values when needed. Otherwise, it's
-        # only dropped in low precision when the chains are evaluated in a batch
-        # smaller than the forward chunk of the state, see `sweep`. The dropped psi is
-        # recomputed later, usually in the forward pass of `Operator.Oloc` without
-        # much extra cost, and it's still kept in ``self._psi``.
+        # only dropped in low precision when some chains are evaluated in a batch
+        # smaller than the forward chunk of the state, i.e. when the chunk doesn't
+        # divide the chains per device, see `sweep`. The dropped psi is recomputed
+        # later, usually in the forward pass of `Operator.Oloc` without much extra
+        # cost, and it's still kept in ``self._psi``.
         if state.use_ref:
             self._return_psi = False
         else:
             chunk_size = getattr(state, "forward_chunk", None)
             ns = self.nsamples // jax.device_count()
-            is_chunk_diff = chunk_size is not None and chunk_size > ns
+            is_chunk_diff = chunk_size is not None and ns % chunk_size != 0
             self._return_psi = not (is_chunk_diff and is_low_precision(state.dtype))
 
         self.reset(initial_spins=initial_spins)
@@ -180,26 +188,17 @@ class Metropolis(Sampler):
         r"""
         Generate new samples by Metropolis sweeps.
 
-        Every Markov chain takes exactly ``nsweeps`` Metropolis steps. A proposal that
-        leaves the configuration unchanged is accepted for free without evaluating
-        the wave function, so the number of batched evaluations is usually smaller
-        than ``nsweeps``.
-        For `~quantax.state.Variational` states the whole sweep runs on the device in
-        one jitted call; other states are swept by a host loop that dispatches one
-        round at a time.
-        The Metropolis-Hastings test accepts on :math:`|\psi(s')/\psi(s)|^n` in
-        float64. ``prob`` :math:`= |\psi|^n` is computed at the end of the sweep as a
-        `~quantax.utils.LogArray`, which doesn't overflow, with :math:`\psi` below
-        single precision promoted to float32.
-
         :param nsweeps:
-            Number of sweeps, default to be ``self._sweep_steps``.
+            Number of Metropolis steps of every Markov chain, including the proposals
+            that leave the configuration unchanged. Default to be
+            ``self._sweep_steps``.
 
         :return:
-            The new samples carrying ``spins`` and ``prob``, and also ``psi`` and
-            ``r`` if the wave function of the sweep matches the forward pass of the
+            The new samples carrying ``spins`` and ``prob``, which is
+            :math:`|\psi|^n` as a `~quantax.utils.LogArray`. They also carry ``psi``
+            and ``r`` if the wave function of the sweep matches the forward pass of the
             state, i.e. unless the state uses local updates, or low precision is used
-            with a forward chunk larger than the number of samples per device.
+            with a forward chunk that doesn't divide the number of samples per device.
             Otherwise they are filled in later, e.g. by
             `~quantax.operator.Operator.Oloc`. ``psi`` is never returned for
             ``nsweeps <= 0``, as the state may have changed since the last sweep.
@@ -211,23 +210,16 @@ class Metropolis(Sampler):
 
         attr = "ref_chunk" if self.use_ref else "forward_chunk"
         chunk_size = getattr(self._state, attr, None)
-        ns = self.nsamples // jax.device_count()
-
-        if chunk_size is not None and chunk_size < ns:
-            # Sweep the Markov chains chunk by chunk, so that at most ``chunk_size``
-            # chains per device are alive in the sweep loop at a time.
-            fn_sweep = chunk_map(
-                self._partial_sweep, in_axes=(None, 0), chunk_size=chunk_size
-            )
-            tree = fn_sweep(nsweeps, self._spins)
-        else:
-            tree = self._partial_sweep(nsweeps, self._spins)
+        fn_sweep = chunk_map(
+            self._partial_sweep, in_axes=(None, 0), chunk_size=chunk_size
+        )
+        tree = fn_sweep(nsweeps, self._spins)
 
         self._spins = tree.spins
         self._psi = tree.psi
         # the sampling probability |psi|^n in the LogArray representation, which
         # doesn't overflow for a plain psi, with psi below single precision promoted
-        # to float32
+        # to single precision
         dtype = jnp.promote_types(self._psi.dtype, jnp.float32)
         abs_psi = LogArray.from_value(abs(self._psi.astype(dtype)))
         self._prob = abs_psi**self._reweight
@@ -239,10 +231,8 @@ class Metropolis(Sampler):
 
     def _partial_sweep(self, nsweeps: int, spins: jax.Array) -> SamplesTree:
         """
-        Generate new samples for a given set of initial spins, on the device for
-        `~quantax.state.Variational` states and by a host loop otherwise. The
-        returned samples carry ``psi`` of the final configurations as evaluated in the
-        sweep.
+        New samples after ``nsweeps`` steps from the given spins, with their ``psi`` as
+        evaluated in the sweep.
         """
         key = get_subkeys()
         # a traced numpy scalar: no recompilation for every ``nsweeps`` and no
@@ -256,33 +246,15 @@ class Metropolis(Sampler):
     def _sweep_host(
         self, key: Key, nsweeps: ArrayLike, spins: jax.Array
     ) -> SamplesTree:
-        """
-        Generate new samples for a given set of initial spins by a host loop.
-
-        Every chain takes exactly ``nsweeps`` Metropolis steps. Each round of the
-        host loop below draws one configuration-changing proposal per chain through
-        `_propose_free_steps`, counting the unchanged proposals encountered on the
-        way as free steps, and evaluates the wavefunction of all proposals in a
-        single batch. The chains therefore progress by different numbers of steps
-        per round. A chain that has completed its ``nsweeps`` steps stays in the
-        batch with a no-op proposal to keep the batch size fixed, and is never
-        updated again, so the returned configuration is the one after exactly
-        ``nsweeps`` steps.
-
-        The loop runs on the host, so its per-round work is kept to the three
-        dispatches of proposal, wavefunction and acceptance: the random key is
-        advanced inside the jitted proposal and acceptance routines and carried
-        from round to round, the wavefunction routine is chosen once before the
-        loop, and the ``done`` flag returned by the proposal is the only host
-        synchronization.
-        """
+        """`_partial_sweep` by a host loop, for states other than `Variational`."""
         state = self._state
         if self.use_ref:
             psi, state_internal = state.init_internal(spins)
         else:
             psi = state.fast_forward(spins)
             state_internal = None
-        samples = SamplesTree(spins, psi, state_internal=state_internal)
+        # a copy, as `_update` donates it and the last samples still hold the spins
+        samples = SamplesTree(jnp.copy(spins), psi, state_internal=state_internal)
 
         def forward(new_spins: jax.Array, samples: SamplesTree) -> SamplesTree:
             if self.use_ref:
@@ -300,7 +272,7 @@ class Metropolis(Sampler):
 
         steps = to_distributed_array(jnp.zeros(spins.shape[0], jnp.int32))
         done = False
-        while not done:
+        while not done:  # the only host synchronization of a round
             key, new_spins, ratio, steps, done = self._propose_free_steps(
                 key, samples.spins, steps, nsweeps
             )
@@ -313,18 +285,8 @@ class Metropolis(Sampler):
     def _sweep_variational(
         self, key: Key, nsweeps: ArrayLike, spins: jax.Array, model: Callable
     ) -> SamplesTree:
-        """
-        The whole loop of rounds of `_sweep_host` run on the device in a single
-        jitted call, for `~quantax.state.Variational` states.
-
-        The jittable forward passes of the state are called with ``model`` passed
-        explicitly, so updating the variational parameters doesn't trigger a
-        recompilation. A ``while_loop`` runs the rounds until every chain has
-        completed its steps. The number of rounds is traced, so no host
-        synchronization happens during the sweep, and the ``done`` reduction of a
-        round is only consumed by the loop condition after the wavefunction
-        evaluation of the same round, which lets XLA overlap the two.
-        """
+        """`_partial_sweep` in one jitted call, for `Variational` states."""
+        # ``model`` is an argument, so that new parameters don't trigger a recompilation
         state = self._state
         assert isinstance(state, Variational)
         use_ref = self.use_ref
@@ -355,6 +317,7 @@ class Metropolis(Sampler):
         nsweeps = jnp.asarray(nsweeps, steps.dtype)
 
         def round_cond(carry):
+            # reduced in the proposal, to overlap with the wave function evaluation
             done = carry[3]
             return ~done
 
@@ -378,38 +341,17 @@ class Metropolis(Sampler):
         self, key: Key, spins: jax.Array, steps: jax.Array, nsweeps: ArrayLike
     ) -> tuple[Key, jax.Array, jax.Array | None, jax.Array, jax.Array]:
         """
-        Draw candidate proposals for every chain and pick the first one that changes
-        its configuration, counting the unchanged candidates before it as free steps.
-
-        A proposal identical to the current configuration is accepted with rate 1,
-        so it is counted as a step of the chain right away without evaluating the
-        wavefunction. Every chain draws ``self._n_candidates`` independent proposals
-        at once. A chain whose candidates are all unchanged only takes free steps in
-        this round, and a chain that has completed its ``nsweeps`` steps takes no
-        step; both keep their own configuration as a no-op proposal, so that the
-        batch size of the subsequent wavefunction evaluation stays fixed. Nothing is
-        iterated until all chains hold a changed proposal, hence the only
-        cross-device reduction is the ``done`` flag.
-
-        :param key:
-            The random key carried through the sweep, advanced on the device.
-
-        :param spins:
-            The current configurations of the chains.
+        Propose a changed configuration for every chain, and count the unchanged
+        proposals drawn before it as free steps.
 
         :param steps:
-            The number of steps taken so far by every chain.
-
-        :param nsweeps:
-            The total number of steps to take in every chain.
+            The number of steps taken so far by every chain, out of ``nsweeps``.
 
         :return:
-            A tuple ``(key, new_spins, propose_ratio, steps, done)``. ``key`` is the
-            advanced random key. ``new_spins`` are the proposals to be evaluated and
-            ``propose_ratio`` their proposal ratios (None if ``self.propose`` doesn't
-            provide them). ``steps`` includes the free steps and the pending step of
-            the proposals to be evaluated, and ``done`` tells whether every chain has
-            completed its ``nsweeps`` steps after the pending step.
+            A tuple ``(key, new_spins, propose_ratio, steps, done)`` of the advanced
+            random key, the proposals to be evaluated, their proposal ratios (None if
+            ``self.propose`` doesn't provide them), the steps including the pending one
+            of the proposals, and whether every chain has then completed its steps.
         """
         K = self._n_candidates
         if K is None:
@@ -428,10 +370,13 @@ class Metropolis(Sampler):
         remaining = nsweeps - steps  # 0 for the chains that have completed the sweep
         # the unchanged candidates before the first changed one are free steps,
         # capped by the remaining steps of the chain
+        # (they are accepted with rate 1 without evaluating the wave function)
         free = jnp.minimum(jnp.where(any_changed, first, K), remaining)
         # keep the first changed candidate if its step is still within the sweep
         take = any_changed & (first < remaining)
         chosen = jnp.take_along_axis(candidates, first[None, :, None], axis=0)[0]
+        # the other chains stay in the batch with a no-op proposal, which keeps the
+        # batch size fixed and leaves ``done`` as the only reduction across devices
         new_spins = jnp.where(take[:, None], chosen, spins)
         if candidate_ratios is None:
             ratio = None
@@ -480,13 +425,8 @@ class Metropolis(Sampler):
         new_samples: SamplesTree,
     ) -> tuple[Key, SamplesTree]:
         """
-        Accept or reject the proposed samples by the Metropolis-Hastings rule.
-
-        :param key:
-            The random key carried through the sweep, advanced on the device.
-
-        :return:
-            A tuple of the advanced random key and the updated samples.
+        Accept or reject the proposed samples by the Metropolis-Hastings rule, and
+        return the advanced random key and the updated samples.
         """
         key, key_accept = jr.split(key)
         nsamples, Nmodes = old_samples.spins.shape
@@ -677,19 +617,16 @@ class MixSampler(Metropolis):
         self, key: Key, old_spins: jax.Array
     ) -> tuple[jax.Array, jax.Array | None]:
         """
-        Propose new configurations by a component sampler chosen independently for
-        every chain, with probability proportional to its ``nsamples``. All
-        components propose and the proposals are selected afterwards, as this
-        routine is vmapped over the candidate slots in `_propose_free_steps` where
-        a ``lax.switch`` would evaluate all branches anyway. ``propose_ratio`` is
-        None if no component provides it, otherwise the components without
-        proposal ratios are assigned the ratio 1.
+        ``(new_spins, propose_ratio)`` of a component sampler chosen independently for
+        every chain. ``propose_ratio`` is None if no component provides it.
         """
         nsamples = old_spins.shape[0]
         n_samplers = len(self._samplers)
         key_choice, *keys = jr.split(key, n_samplers + 1)
         idx = jr.choice(key_choice, n_samplers, (nsamples,), p=self._ratio)
 
+        # All components propose for every chain: under the vmap over the candidates in
+        # `_propose_free_steps`, a ``lax.switch`` would evaluate all branches anyway.
         new_spins = []
         ratios = []
         for sampler, key in zip(self._samplers, keys):

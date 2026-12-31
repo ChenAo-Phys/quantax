@@ -83,15 +83,14 @@ def test_negative_translation_apbc_sign(extent, particle_type):
     t = Translation((1, 0))
     expected = np.tile(_translated_sites(lattice, (1, 0)), nblocks) + block
     # the elements are the powers [1, g, g^2, ...] of the generator g, with the
-    # sign of c_i^dag -> c_g(i)^dag stored on the site g(i)
+    # sign of c_i^dag -> c_g(i)^dag stored on the site i
     g = np.asarray(t._perm[1])
     assert np.array_equal(g, expected)
     # +1 moves the x = 3 column across the boundary, -1 moves the x = 0 column
     assert t._perm_sign.dtype == np.int8  # real boundaries keep integer signs
-    assert np.array_equal(np.asarray(t._perm_sign[1])[g], np.where(x == 3, -1, 1))
+    assert np.array_equal(np.asarray(t._perm_sign[1]), np.where(x == 3, -1, 1))
     tn = Translation((-1, 0))
-    sign = np.asarray(tn._perm_sign[1])[np.asarray(tn._perm[1])]
-    assert np.array_equal(sign, np.where(x == 0, -1, 1))
+    assert np.array_equal(np.asarray(tn._perm_sign[1]), np.where(x == 0, -1, 1))
     assert np.all(np.asarray(Translation((0, -1))._perm_sign) == 1)
 
 

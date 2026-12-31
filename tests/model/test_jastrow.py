@@ -35,7 +35,14 @@ import pytest
 from quantax.sites import Square, Chain
 from quantax.global_defs import PARTICLE_TYPE, get_sites, get_lattice
 from quantax.symmetry import TransND
-from quantax.model import Jastrow, GeneralJastrowMF, GeneralPf
+from quantax.model import (
+    Jastrow,
+    GeneralJastrowMF,
+    GeneralPf,
+    BCS,
+    GeneralDet,
+    UnrestrictedDet,
+)
 from _dtype import use_dtype
 
 
@@ -221,6 +228,30 @@ def test_generaljastrowmf_sublattice_needs_translations():
         GeneralJastrowMF(SimpleNamespace(), mf, use_sublattice=True)
 
 
+@pytest.mark.parametrize("mf_cls", [GeneralPf, BCS])
+def test_generaljastrowmf_rejects_sign_changing_pairing(mf_cls):
+    # The translation by 3 sites permutes the 12 partons in 3 odd cycles of length 4, so
+    # the paired states have the eigenvalue -1, while a sum over the cell assumes 1
+    net = SimpleNamespace()
+    Chain(12, Nparticles=(6, 6))
+    mf = mf_cls(sublattice=(3,))
+    with pytest.raises(ValueError, match="translation by 3 sites along the axis 0"):
+        GeneralJastrowMF(net, mf, use_sublattice=True)
+    # accepted without the sum, with the suggested sublattice (6 cycles of length 2),
+    # and for a determinant
+    GeneralJastrowMF(net, mf)
+    GeneralJastrowMF(net, mf_cls(sublattice=(6,)), use_sublattice=True)
+    GeneralJastrowMF(net, GeneralDet(sublattice=(3,)), use_sublattice=True)
+
+
+def test_generaljastrowmf_accepts_pairing_of_fermions():
+    # the translation of fermions is the one of the pairing, without another sign
+    Chain(6, 1, PARTICLE_TYPE.spinful_fermion, Nparticles=(3, 3))
+    for mf_cls in (GeneralPf, BCS):
+        mf = mf_cls(sublattice=(3,))
+        GeneralJastrowMF(SimpleNamespace(), mf, use_sublattice=True)
+
+
 def test_generaljastrowmf_net_output_size():
     # one value without the sublattice, and one per translation within the sublattice
     # cell with it, checked while tracing
@@ -327,13 +358,15 @@ _LATTICES["spinful apbc"] = lambda: Chain(
 )
 
 
-def _symmetrized_checks(gj, net, pf, symm, configs, s0, s1, s2):
+def _symmetrized_checks(gj, net, mf, symm, configs, s0, s1, s2):
     rows = _rows(configs, s0, s1, s2)
+    # upper bounds of the flips, also for the two spin sectors separately
+    mode = {name: 2 for name in gj.required_update_modes}
 
     def projected(s, factor):
         # P [factor * mf](s), the factor being J_0 or 1
         s_symm = symm.get_symm_spins(s)
-        x = jax.vmap(lambda t: pf(t) * factor(t))(s_symm)
+        x = jax.vmap(lambda t: mf(t) * factor(t))(s_symm)
         return symm.symmetrize(x, s).value()
 
     @eqx.filter_jit
@@ -344,8 +377,8 @@ def _symmetrized_checks(gj, net, pf, symm, configs, s0, s1, s2):
         proj_mf = jax.vmap(lambda s: projected(s, lambda t: 1.0))(configs)
         # the reference states of all translated configurations are updated together
         psi0, internal = gj.init_internal(s0)
-        psi1, internal1 = gj.ref_forward(s1, s0, {"nflips": 2}, internal, True)
-        psi2 = gj.ref_forward(s2, s1, {"nflips": 2}, internal1, False)
+        psi1, internal1 = gj.ref_forward(s1, s0, mode, internal, True)
+        psi2 = gj.ref_forward(s2, s1, mode, internal1, False)
         ref = jnp.stack([x.value() for x in (psi0, psi1, psi2)])
         return psi, proj, proj_mf, ref, psi[np.array(rows)]
 
@@ -359,23 +392,27 @@ def _fit_residual(psi, ref):
 
 
 @pytest.mark.parametrize(
-    "lattice, sublattice, subsector, sector, dtype",
+    "mf_cls, lattice, sublattice, subsector, sector, dtype",
     [
         # k = pi on the 4-site chain: real characters +-1, also compatible with the
         # period-2 sublattice
-        ("spinful", (4,), 2, 2, jnp.float64),
-        ("spinful", (2,), 1, 2, jnp.float64),
-        ("spinful apbc", (4,), 2, 2, jnp.float64),
-        ("spinful apbc", (2,), 1, 2, jnp.float64),
-        ("spin chain", (4,), 2, 2, jnp.float64),
+        (GeneralPf, "spinful", (4,), 2, 2, jnp.float64),
+        (GeneralPf, "spinful", (2,), 1, 2, jnp.float64),
+        (GeneralPf, "spinful apbc", (4,), 2, 2, jnp.float64),
+        (GeneralPf, "spinful apbc", (2,), 1, 2, jnp.float64),
+        (GeneralPf, "spin chain", (4,), 2, 2, jnp.float64),
         # k = (pi, 0) pins the order of the axes
-        ("spin", (2, 2), (1, 0), (1, 0), jnp.float64),
+        (GeneralPf, "spin", (2, 2), (1, 0), (1, 0), jnp.float64),
         # k = pi/2 pins the dtype: a real factor and reference give a complex state
-        ("spinful", (4,), 1, 1, jnp.complex128),
+        (GeneralPf, "spinful", (4,), 1, 1, jnp.complex128),
+        # the determinants are invariant under the translations by two sites
+        (UnrestrictedDet, "spinful", (2,), 1, 2, jnp.float64),
+        (GeneralDet, "spinful apbc", (2,), 1, 2, jnp.float64),
+        (GeneralDet, "spin chain", (2,), 1, 2, jnp.float64),
     ],
 )
 def test_generaljastrowmf_sublattice_projects_product_state(
-    x64, lattice, sublattice, subsector, sector, dtype
+    x64, mf_cls, lattice, sublattice, subsector, sector, dtype
 ):
     # J_r(s) = J_0(T_r s) for a covariant net, and the net output averages J_r over
     # the cells related by the sublattice translations, under which the reference
@@ -394,15 +431,15 @@ def test_generaljastrowmf_sublattice_projects_product_state(
     _LATTICES[lattice]()
     symm = TransND(sector=sector)
     net = _CellNet(jnp.array(_CELL_W[lattice]), sublattice)
-    pf = GeneralPf(sublattice=sublattice, dtype=jnp.float64)
-    gj = GeneralJastrowMF(net, pf, use_sublattice=True, subsector=subsector)
+    mf = mf_cls(sublattice=sublattice, dtype=jnp.float64)
+    gj = GeneralJastrowMF(net, mf, use_sublattice=True, subsector=subsector)
     assert gj.sublattice == sublattice
-    assert gj.required_update_modes == pf.required_update_modes
+    assert gj.required_update_modes == mf.required_update_modes
     if get_sites().is_fermion:
         configs, hops = _spinful_configs(), _spinful_hops()
     else:
         configs, hops = _all_configs(), _spin_hops()
-    out = _symmetrized_checks(gj, net, pf, symm, configs, *hops)
+    out = _symmetrized_checks(gj, net, mf, symm, configs, *hops)
     psi, proj, proj_mf, ref, direct = out
     # The projections have nodes, so the tolerances are set by the largest amplitude
     # (errors are <~1e-13 of it).

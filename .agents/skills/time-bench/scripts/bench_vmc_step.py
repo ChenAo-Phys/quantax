@@ -54,7 +54,8 @@ NSAMPLES = NSAMPLES_PER_DEVICE * jax.device_count()  # weak scaling
 MAX_PARALLEL = (8192, 2048)  # (forward, backward) per device, from bench_batch_size.py
 NREP = 10  # timed steps after 1 compile/warmup step
 
-# Fixed work per solve: rtol=atol=0 stops lsmr only at maxiter, so in weak
+# Fixed work per solve: rtol=atol=0 stops lsmr only at maxiter (or when rounding
+# errors increase the residual, seen after ~150 iterations), so in weak
 # scaling the solver column measures per-iteration cost + communication, not the
 # nsamples-dependent iteration count. For the solver share at production
 # settings (Step 2), use the production solver instead and set LSMR_ITERS = None.
@@ -91,7 +92,7 @@ for i in range(NREP + 1):
     t2 = perf_counter()
     Obar = jax.block_until_ready(optimizer.get_Obar(samples))
     t3 = perf_counter()
-    step, optimizer._buffers = optimizer.solve(Obar, Ebar, optimizer._buffers)
+    step = optimizer.solve(Obar, Ebar)
     jax.block_until_ready(step)
     t4 = perf_counter()
     del Ebar, Obar

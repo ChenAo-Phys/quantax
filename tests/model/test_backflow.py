@@ -227,9 +227,12 @@ def test_wrong_net_output_shape():
         eqx.filter_eval_shape(model, _configs()[0])
 
 
+@pytest.mark.parametrize("lattice", ["spinful", "spin"])
 @pytest.mark.parametrize("dtype", [None, jnp.float32, jnp.complex128])
-def test_dtype_casts_net_output(x64, dtype):
-    _LATTICES["spinful"]()
+def test_dtype_casts_net_output(x64, dtype, lattice):
+    _LATTICES[lattice]()
     model = GeneralDetBackflow(_ConstNet(jnp.ones((8, 4), jnp.float64)), dtype=dtype)
     psi = eqx.filter_eval_shape(model, _configs()[0])
     assert psi.sign.dtype == (jnp.float64 if dtype is None else dtype)
+    # not promoted by the ordering signs
+    assert psi.logabs.dtype == (jnp.float32 if dtype == jnp.float32 else jnp.float64)

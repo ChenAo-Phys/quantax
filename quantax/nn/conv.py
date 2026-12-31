@@ -161,25 +161,14 @@ def circular_pad(
     x: jax.Array, padding: int | Sequence[int] | Sequence[tuple[int, int]]
 ) -> jax.Array:
     r"""
-    Circular padding on all physical dimensions of a feature map.
-
-    The input ``x`` is given in the *neighbor representation* with shape
-    ``(channels, Lx, Ly, ...)``, where the trailing axes must match the lattice
-    shape ``get_lattice().shape[1:]`` and the leading axes are channels. Each
-    physical dimension is padded according to ``padding``, wrapping around the
+    Circular padding on all physical dimensions of a feature map, wrapping around the
     boundary for periodic or anti-periodic boundary conditions.
 
-    The wrap obeys the lattice periodicity in the *original representation*, not a
-    naive per-axis wrap of the neighbor grid: for skewed arrangements such as
-    `~quantax.sites.TriangularB` a plain wrap is only covariant under a subgroup
-    of the translations. The correct (possibly twisted) wrap is derived
-    automatically from ``to_neighbor_repr``, assuming one step on the neighbor
-    grid translates all sites by the same lattice vector. It reduces to a plain
-    wrap when the neighbor grid is an unskewed torus (e.g. square lattices, whose
-    ``to_neighbor_repr`` is the identity).
-
-    Implemented as a single gather with a statically-built index, which is
-    memory-bandwidth optimal and noticeably faster than ``jnp.pad(mode="wrap")``.
+    The input is given in the *neighbor representation*, while the wrap obeys the
+    lattice periodicity in the *original representation*. It is a plain per-axis wrap
+    for e.g. square lattices, and a twisted one for skewed arrangements such as
+    `~quantax.sites.TriangularB`. This assumes that one step on the neighbor grid
+    translates all sites by the same lattice vector.
 
     :param x:
         The feature map of shape ``(channels, Lx, Ly, ...)`` in neighbor
@@ -256,8 +245,7 @@ class Conv(eqx.Module):
 
     - periodic and anti-periodic dimensions (``boundary != 0``) are wrapped with
       `~quantax.nn.circular_pad` (a "SAME"-sized wrap, no anti-periodic sign);
-    - open dimensions (``boundary == 0``) are zero-padded ("SAME") inside
-      `jax.lax.conv_with_general_padding`.
+    - open dimensions (``boundary == 0``) are zero-padded ("SAME").
 
     The output therefore has the same spatial shape as the input (for unit
     stride). The input/output are given in the *neighbor representation*.

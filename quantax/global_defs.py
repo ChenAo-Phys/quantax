@@ -14,7 +14,9 @@ def set_default_dtype(dtype: DTypeLike) -> None:
     Recommended to be ``jnp.float32`` or ``jnp.complex64``. Default to ``jnp.float32``.
 
     .. note::
-        This doesn't alter the computation inside ``quantax.model``.
+        This doesn't alter the computation inside the neural networks of
+        ``quantax.model``. The mean-field models, e.g. `~quantax.model.GeneralDet`,
+        use it unless their ``dtype`` is given.
     """
     dtype = jnp.dtype(dtype)
 

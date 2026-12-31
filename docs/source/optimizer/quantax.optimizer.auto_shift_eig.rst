@@ -3,4 +3,9 @@
 
 .. currentmodule:: quantax.optimizer
 
-.. autofunction:: auto_shift_eig
+.. autoclass:: auto_shift_eig()
+   :show-inheritance:
+   :members:
+   :inherited-members:
+
+   .. automethod:: __init__

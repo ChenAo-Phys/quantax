@@ -5,20 +5,15 @@ description: Submit JAX and Quantax jobs to slurm GPU clusters. Use when running
 
 # CRITICAL: General rules
 
-- On remote clusters, **NEVER** use `find /` or scan outside the project directory. The HPC filesystem has millions of files and these commands will hang forever.
-- **NEVER** touch jobs submitted outside the current project, as they might be handled by other agents. Only cancel jobs you submitted yourself.
-- **NEVER** `cp`, `stat` or read the data files (checkpoints, `.npz`, ...) of a RUNNING job on a Lustre scratch filesystem (e.g. NERSC `$SCRATCH`). A hung `cp` there held Lustre locks and blocked the job's next checkpoint write until the job had to be cancelled. Copy outputs once, with a single rsync, after the job's save has finished (check the gpu-out timestamp). Run analysis on the local machine or inside a compute allocation, not on shared login nodes. If a login-node process is stuck in D/I state on scratch, stop touching that path and report it to the site's help desk.
 - Choose the **number of nodes** deliberately per job: too many wastes budget, too few delays the run or overflows GPU memory. Scale to the problem size, not the template default.
 - Run a small-scale time benchmark before starting a big simulation (see the `time-bench` skill).
 - If the compilation at the start of a big multi-node simulation is costly, precompile it in a single-node job (see the `precompile` skill).
 
 # Job scripts
 
-A brief introduction to job scripts is included in the HPC usage section of `tutorials/sharp_bits`. Here is a more detailed explanation.
-
 There are 3 ways to submit JAX jobs to HPC clusters as listed below, each with a slurm template in `scripts/`. The templates take the python script as the first sbatch argument (`$1`), which is how the submit scripts below invoke them: `sbatch <template> <python_script>`.
 
-The templates are probably not directly usable: fill in their `<placeholders>` and check the cluster documentation for required additions (see cluster-specific usage below). Do **NOT** modify the templates in `scripts/`. Copy them into the project directory and modify the copy.
+The templates are probably not directly usable: fill in their `<placeholders>` and check the cluster documentation for required additions (see [Cluster-specific usage](#cluster-specific-usage)). Do **NOT** modify the templates in `scripts/`. Copy them into the project directory and modify the copy.
 
 ## Option 1: Single-node, only one process
 
@@ -26,13 +21,17 @@ See `scripts/single_node.slurm` for the job script. Nothing else is needed in th
 
 ## Option 2: Multi-node, one process per GPU
 
-See `scripts/process_per_gpu.slurm` for the job script, and initialize JAX as in [Distributed initialization](#distributed-initialization). Keep `--gpu-bind=none`: each rank picks its GPU by `SLURM_LOCALID` in the node's full GPU list (a bare `jax.distributed.initialize()` does the same). Any per-task binding (`--gpu-bind=map_gpu:...`/`single`, or the binding a bare `--gpus-per-task` implies) renumbers each rank's GPU to ordinal 0, and ranks 1..n-1 die with `invalid device ordinal`.
+This is the recommended mode for submitting jobs.
+
+See `scripts/process_per_gpu.slurm` for the job script, and initialize JAX as in [Distributed initialization](#distributed-initialization). Keep `--gpus-per-node` with `--gpu-bind=none`: each rank picks its GPU by `SLURM_LOCALID` in the node's full GPU list (a bare `jax.distributed.initialize()` does the same). Any per-task binding (`--gpu-bind=map_gpu:...`/`single`, or the binding a bare `--gpus-per-task` implies) renumbers each rank's GPU to ordinal 0, and ranks 1..n-1 die with `invalid device ordinal`. The template's `srun --distribution=block:block --cpu-bind=sockets` puts rank k on the CPU socket of GPU k where every GPU has its own socket (GH200); check it once with `os.sched_getaffinity(0)` on each rank.
+
+Why one process per GPU: with one process per node, inter-node point-to-point traffic (the all-to-all of a reshard, collective permutes) is capped per process when several GPUs of a node send at once.
 
 ## Option 3: Multi-node, one process per node
 
-This is the recommended mode for submitting jobs.
-
 See `scripts/process_per_node.slurm` for the job script, and initialize JAX as in [Distributed initialization](#distributed-initialization). A bare `jax.distributed.initialize()` sets `local_device_ids=[SLURM_LOCALID]`, so every node silently uses only its first GPU.
+
+This approach provides faster compilation but slower communications. In most cases, option 2 is still recommended.
 
 ## Distributed initialization
 
@@ -68,9 +67,14 @@ if jax.process_index() == 0:
 
 All templates (and `submit_compute.sh`) export the same `XLA_FLAGS`, explained in their comments. Unknown flags are fatal at startup, so check new ones against the cluster's jaxlib, e.g. `JAX_PLATFORMS=cpu XLA_FLAGS="..." python -c "import jax; jax.numpy.ones(1)"` on a login node.
 
-- `--xla_gpu_nccl_termination_timeout_seconds=600` makes a stuck NCCL rendezvous fail after 10 min instead of hanging (see [Monitor jobs](#monitor-jobs)). Raise it for very large jobs: a healthy 1024-GPU clique init took ~9 min.
+- `--xla_gpu_nccl_termination_timeout_seconds=600` makes a stuck NCCL rendezvous fail after 10 min instead of hanging (see [Troubleshooting](#troubleshooting-broken-environments)). Raise it for very large jobs: a healthy 1024-GPU clique init took ~9 min.
 - Multi-GPU executables with XLA command buffers (CUDA graphs) can crash with `Failed to add memset node to a CUDA graph: CUDA_ERROR_INVALID_VALUE`, typically in the sampler's `jit_batch_forward`, because CUDA graphs cannot capture memsets on `cuda_async`-allocated memory. Append `--xla_gpu_enable_command_buffer=` to `XLA_FLAGS` whenever you set `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async` or see this error. It has a cost: every while-loop condition becomes a host sync (a small 2-GPU run with the default allocator ran clean and ~9% faster with command buffers on). Single-GPU jobs are unaffected.
-- An OOM at step >= 1 on a single huge allocation, while the total free memory is ample, is allocator fragmentation. Switch the allocator (BFC <-> `cuda_async`) before cutting samples, and retry in a fresh process: a process that has OOMed keeps its leftover buffers.
+
+## GPU memory
+
+- Set `XLA_PYTHON_CLIENT_PREALLOCATE=false` and `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9` if the Jacobian takes more than half of the memory of a GPU. JAX by default preallocates one pool, which gets fragmented: small arrays end up in the place of the last Jacobian, and the next one doesn't fit any more, after a few to some tens of steps. The symptom is an OOM at step >= 1 on a single huge allocation, while the total free memory is ample. Without the preallocation the same runs passed at the same speed. The fraction is needed because JAX otherwise can't use more than 75 % of the memory without the preallocation; take 0.8 for solvers with `use_jaxmg=True`, which allocate about 5 GB on their own.
+- `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async` also avoids the fragmentation, but in multi-GPU jobs the temporary buffers of a Jacobian chunk can then lie outside the preallocated pool and need free memory there. Combined with `XLA_PYTHON_CLIENT_PREALLOCATE=false`, JAX reports a memory limit of 0, and `quantax.utils.to_columns` always takes its slower in-place exchange.
+- Retry after an OOM in a fresh process: a process that has OOMed keeps its leftover buffers.
 
 # Submit jobs
 
@@ -104,20 +108,13 @@ If the agent is running on a cluster login node, use `scripts/submit_login.sh`. 
 
 ## Submission on a compute node
 
-If the agent is running on a compute node, it is already inside a slurm allocation, so there is no `sbatch` and no slurm template. `scripts/submit_compute.sh` launches the python script detached with `nohup` using the allocation's resources and prints the PID. The default launcher is `python -u` (option 1); for the multi-process layouts (options 2 and 3), set `RUN_CMD="srun --cpu-bind=none python -u"`.
+If the agent is running on a compute node, it is already inside a slurm allocation, so there is no `sbatch` and no slurm template. `scripts/submit_compute.sh` launches the python script detached with `nohup` using the allocation's resources and prints the PID. The default launcher is `python -u` (option 1); for the multi-process layouts set `RUN_CMD="srun --distribution=block:block --cpu-bind=sockets python -u"` (option 2) or `RUN_CMD="srun --cpu-bind=none python -u"` (option 3).
 
-To get an allocation for debugging or timing without the agent sitting on the node, hold one with `salloc --no-shell -N <nodes> --ntasks-per-node=<tasks> -t 01:00:00 <cluster args>` or `sbatch -N <nodes> --ntasks-per-node=<tasks> -t 01:00:00 <cluster args> --wrap 'sleep 3600'`, where `<tasks>` is the layout you will run (1 for option 3, the GPUs per node for option 2). Then run commands from the login node with `setsid nohup srun --jobid=<J> --overlap -N <nodes> --ntasks-per-node=<tasks> <cmd> > <log> 2>&1 < /dev/null &`. Pass `-N` and `--ntasks-per-node` to every step: the [Distributed initialization](#distributed-initialization) snippet reads `SLURM_NTASKS_PER_NODE`, which such a step gets only from that option. Without `< /dev/null`, `srun` forwards the caller's stdin to the first task. `scancel <J>` as soon as you are done, because the held node is charged and blocked until then.
-
-# Monitor jobs
-
-- Check queue status with `squeue -u $USER`. After submitting, verify the job starts and inspect the early output for crashes instead of assuming success.
-- Output goes to `gpu-out.<job_id>` / `gpu-err.<job_id>` in the job folder (`gpu-out.<timestamp>` / `gpu-err.<timestamp>` for compute-node launches).
-- A multi-process job can hang as RUNNING instead of failing: `squeue` keeps showing `R` and gpu-err may stay empty. Seen causes: an OOM (also a compile-time autotuner OOM) on some ranks while the others block in an NCCL rendezvous, an NCCL core/plugin version skew at the first clique init (see [NERSC Perlmutter](#nersc-perlmutter)), and two CUDA PJRT plugins splitting the ranks (see [Troubleshooting](#troubleshooting-broken-environments)). Judge liveness by progress lines in gpu-out (e.g. a per-step print) and their timestamps.
-- If no step appears within ~15 min of when the first one is due, dump the stacks on every node BEFORE `scancel`, then fix and resubmit. With `py-spy` installed in the env (activate it first), from the login node: `srun --jobid=<id> --overlap -N <nodes> --ntasks-per-node=1 bash -c 'for p in $(pgrep -u $USER "^python"); do py-spy dump --pid $p; done' < /dev/null`. The templates' NCCL termination timeout catches rendezvous wedges, not every hang (a memory-pressure wedge slipped past it).
-- For jobs that already left the queue, `sacct -X -j <job_id>` shows the final state (COMPLETED / FAILED / OOM / TIMEOUT).
-- To stop a job: `scancel <job_id>` for submitted jobs, `kill <PID>` for compute-node launches. Only stop jobs you started.
+To get an allocation for debugging or timing without the agent sitting on the node, hold one with `salloc --no-shell -N <nodes> --ntasks-per-node=<tasks> -t 01:00:00 <cluster args>` or `sbatch -N <nodes> --ntasks-per-node=<tasks> -t 01:00:00 <cluster args> --wrap 'sleep 3600'`, where `<tasks>` is the layout you will run (the GPUs per node for option 2, 1 for option 3). Then run commands from the login node with `setsid nohup srun --jobid=<J> --overlap -N <nodes> --ntasks-per-node=<tasks> <cmd> > <log> 2>&1 < /dev/null &`. Pass `-N` and `--ntasks-per-node` to every step: the [Distributed initialization](#distributed-initialization) snippet reads `SLURM_NTASKS_PER_NODE`, which such a step gets only from that option. Without `< /dev/null`, `srun` forwards the caller's stdin to the first task. `scancel <J>` as soon as you are done, because the held node is charged and blocked until then.
 
 # Troubleshooting broken environments
+
+- A multi-process job can hang as RUNNING instead of failing: `squeue` keeps showing `R` and gpu-err may stay empty. Seen causes: an OOM (also a compile-time autotuner OOM) on some ranks while the others block in an NCCL rendezvous, `--xla_gpu_shard_autotuning=false` (see the comments of the templates), an NCCL core/plugin version skew at the first clique init (see `clusters/perlmutter.md`), and two CUDA PJRT plugins splitting the ranks (see [Troubleshooting](#troubleshooting-broken-environments)). Judge liveness by progress lines in gpu-out (e.g. a per-step print) and their timestamps.
 
 - **Ranks hang with 0 bytes of stdout, or a 2-rank job dies on a Triton MLIR parse error**, and stderr contains `ALREADY_EXISTS: PJRT_Api already exists for device type cuda`: two CUDA PJRT plugins are installed (e.g. a leftover jax-cuda12 plugin after a CUDA-13 upgrade), and each rank picks one at random. Uninstall the stale pair (`pip uninstall -y jax-cuda12-plugin jax-cuda12-pjrt`); `ls site-packages/jax_plugins` must show exactly one entry.
 - **`jax.device_count()` equals the process count, or "cuDNN not found"**: JAX fell back to CPU. The `nvidia-{cudnn,nccl,nvshmem}-cu12`/`-cu13` twins share `site-packages/nvidia/<lib>/`, so uninstalling one deletes the other's files. After removing cu12 twins, run `pip install --force-reinstall --no-deps nvidia-cudnn-cu13==<v> nvidia-nccl-cu13==<v> nvidia-nvshmem-cu13==<v>` (the installed versions), then check that `nvidia/cudnn/lib/libcudnn.so.9` and `nvidia/nccl/lib/libnccl.so.2` exist.
@@ -128,68 +125,11 @@ To get an allocation for debugging or timing without the agent sitting on the no
 
 # Cluster-specific usage
 
-## NERSC Perlmutter
+Before writing a job script or submitting to one of these clusters, read its file in `clusters/`: required `#SBATCH` lines, environment setup, limits, and known failures.
 
-Include the following lines in the job script.
+- NERSC Perlmutter: `clusters/perlmutter.md`
+- Caltech Resnick: `clusters/resnick.md`
+- Flatiron Rusty: `clusters/rusty.md`
+- CSCS Clariden: `clusters/clariden.md`
 
-```bash
-#SBATCH --constraint=gpu  # A100 40GB; for 80GB nodes use --constraint='gpu&hbm80g'
-#SBATCH --qos=regular  # x1 (x0.75 at >= 128 nodes). premium: starts much sooner, x2 (x4 once 20% of the allocation went to premium), max 5 submitted jobs. debug: 30 min, x1, for smoke tests
-#SBATCH --account=<account_name>
-
-...
-
-# Slingshot network: the nccl module supplies NERSC's aws-ofi-nccl (CXI) net plugin.
-# Without it, NCCL silently falls back to TCP (~12-25x slower inter-node).
-# JAX loads its own pip NCCL (nvidia-nccl-cuXX), so pick the module for jax's CUDA
-# major and pin the pip NCCL to the module's version, e.g. for jax cuda13:
-#   module load nccl/2.29.2-cu13  +  pip install --no-deps nvidia-nccl-cu13==2.29.2
-# nccl/2.24.3 is the cuda12 pairing; it swaps cudatoolkit 13.2 for 12.9.
-module load nccl/2.29.2-cu13  # check `module avail nccl` and `pip list | grep nccl`
-export FI_MR_CACHE_MONITOR=userfaultfd  # FI_* and NCCL_CROSS_NIC: stability insurance, ~0 throughput effect
-export FI_CXI_DEFAULT_CQ_SIZE=131072
-export NCCL_CROSS_NIC=1
-```
-
-- A pip NCCL newer than the plugin's (2.31.2 against the 2.29.2 module) stochastically wedged the first multi-node clique init: the job stays RUNNING, the GPUs spin at 100%, and nothing is printed. Re-check `pip list | grep nccl` after any jax/pip change, because re-pulling the bundled NCCL brings the wedge back.
-- To confirm the RDMA path once, run with `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET`. Healthy logs show `Using network AWS Libfabric` and `via NET/AWS Libfabric/{0..3}/GDRDMA`; `NET/Socket` means a TCP fallback. A `NCCL WARN NCCL library version is too old` line (jaxlib built against a newer 2.29.x) is harmless with this pin. Do not leave `NCCL_DEBUG` on in production.
-- Walltime is limited to 48 hours (debug 30 min, interactive 4 h). Each node has 4 A100 GPUs.
-- Before a large job, estimate the charge = nodes x hours x QOS factor and check the balance with `iris` (the GPU allocation is the `<project>_g` row). A regular job with 127 nodes or fewer pays the full rate, so 128 nodes cost less per node-hour than 120.
-- Job folders belong under `$SCRATCH`, not the home directory. `$SCRATCH` is purged: inputs staged there (initial parameters, checkpoints, saved chains) can disappear between runs, so check that they exist before submitting and keep master copies outside scratch.
-- To hold a node for debugging or timing (see [Submission on a compute node](#submission-on-a-compute-node)): `salloc --no-shell -q interactive -C 'gpu&hbm80g' -N 1 --ntasks-per-node=<tasks> --gpus-per-node=4 -t 01:00:00 -A <account>`.
-
-## Caltech Resnick
-
-Instead of `#SBATCH --gpus-per-node=<count>`, use `#SBATCH --gres=gpu:<type>:<count>`. For option 2 the verified form is `--ntasks-per-node=<GPUs per node> --gres=gpu:<type>:<GPUs per node> --gpu-bind=none`.
-Valid types: p100, v100, h100, nvidia_h200, nvidia_l40s, nvidia_b300_sxm6_ac.
-Also include the following lines in the job script.
-
-```bash
-#SBATCH --partition=gpu
-##SBATCH --reservation=<reservation_name>  # include if there is reservation
-```
-
-Jobs in a reservation are killed at its end time (`ResvOverRun=0`), and reservations have been extended silently. Re-check `scontrol show reservation <name>` close to the deadline before sizing `--time` or cutting a run short for the end date, and prefer a stop time the job reads at runtime over a hard-coded one.
-
-There is no `$SCRATCH`; the templates then fall back to `$HOME/jax_cache` for the compilation cache — point `JAX_COMPILATION_CACHE_DIR` elsewhere if the home quota is tight.
-
-
-## Flatiron Rusty
-
-Include the following lines in the job script.
-
-```bash
-#SBATCH --partition=gpu      # or gpuxl, see below
-#SBATCH --constraint=<type>  # gpu: h100 (4x SXM5 or 8x PCIe nodes), a100-80gb (4/node); gpuxl: h200 (4 or 8/node), h100 (4x SXM5)
-#SBATCH --mem=<N>G           # not --mem=0 on multi-node jobs: it exceeds the per-user QOS memory cap (QOSMaxMemoryPerUser)
-```
-
-- The A100-40GB nodes are gone, so `-C a100-40gb` matches no node. `-C h100` matches both the 4-GPU SXM5 and the 8-GPU PCIe nodes, so `--gpus-per-node=8` lands on PCIe nodes only.
-- The `gpu` QoS allows 7 days and at most 16 GPUs per user. The `gpuxl` QoS allows at most 3 days and needs at least 4 GPUs per job (smaller requests are rejected with `QOSMinGRES`), so request whole nodes. Queue times differ a lot between node types; gpuxl often starts sooner.
-- JAX ships its own CUDA via pip wheels: do not `module load cuda/...` before jax, because it breaks the pip cuSPARSE.
-
-Multi-GPU (sharded) jobs on Rusty H100 nodes have crashed at the first sharded op with `Failed to add memset node to a CUDA graph` (see [XLA flags](#xla-flags)), although a later small 2-GPU run there with the default allocator was clean. Until command buffers are re-tested on your model, disable them in multi-GPU Rusty jobs:
-
-```bash
-export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_enable_command_buffer="
-```
+For a cluster without a file, check its documentation and add a file here once its setup is verified.

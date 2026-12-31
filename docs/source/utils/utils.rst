@@ -40,8 +40,21 @@ Array
     local_to_global
     local_to_replicated
     to_replicated_numpy
+    to_columns
     array_extend
     array_set
+
+
+Linear algebra
+--------------------------------
+
+.. autosummary::
+    :nosignatures:
+    :toctree:
+
+    gram
+    matmul
+    cholesky_qr
 
 
 Precision
@@ -52,6 +65,7 @@ Precision
     :toctree:
 
     is_low_precision
+    double_precision
     precision_context
 
 

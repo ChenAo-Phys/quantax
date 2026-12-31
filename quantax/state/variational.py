@@ -10,7 +10,7 @@ from enum import Enum
 import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import Mesh
 import jax.flatten_util as jfu
 import equinox as eqx
 
@@ -22,7 +22,6 @@ from ..utils import (
     chunk_map,
     jit_chunk_vmap,
     make_mesh,
-    get_distributed_P,
     to_distributed_array,
     to_replicated_array,
     filter_tree_map,
@@ -48,21 +47,27 @@ class VS_TYPE(Enum):
         or holomorphic complex -> complex
 
     1: non_holomorphic
-        Non-holomorphic complex parameters -> complex outputs
+        Non-holomorphic complex parameters -> complex outputs. The Jacobian of a
+        sample is the real matrix of two rows
 
         .. math::
 
-            ∇_θ ψ = [∇_{θ_r} ψ_r + i ∇_{θ_r} ψ_i, ∇_{θ_i} ψ_r + i ∇_{θ_i} ψ_i]
+            \begin{pmatrix} ∇_{θ_r} ψ_r & ∇_{θ_i} ψ_r \\
+            ∇_{θ_r} ψ_i & ∇_{θ_i} ψ_i \end{pmatrix}
 
     2: real_to_complex
-        Real parameters -> complex outputs
+        Real parameters -> complex outputs. The Jacobian of a sample is the real
+        matrix of two rows
 
         .. math::
 
-            ∇_θ ψ = ∇_θ ψ_r + i ∇_θ ψ_i
+            \begin{pmatrix} ∇_θ ψ_r \\ ∇_θ ψ_i \end{pmatrix}
 
-    Check the table below for the size and data type of gradient matrices with
-    :math:`N_s` sampels and :math:`N_p` parameters.
+    Here :math:`ψ_r` and :math:`ψ_i` stand for the real and imaginary parts of
+    :math:`\log ψ`. The rows of the samples follow each other, so the real and
+    imaginary parts of a sample are adjacent rows, and the SR equation is a real
+    one. Check the table below for the size and data type of gradient matrices with
+    :math:`N_s` samples and :math:`N_p` parameters.
 
     .. list-table::
         :widths: 25 25 20 20
@@ -81,11 +86,11 @@ class VS_TYPE(Enum):
             - :math:`N_p \times N_p` complex
             - :math:`N_s \times N_s` complex
         *   - 1: non_holomorphic
-            - :math:`N_s \times 2N_p` complex
+            - :math:`2N_s \times 2N_p` real
             - :math:`2N_p \times 2N_p` real
             - :math:`2N_s \times 2N_s` real
         *   - 2: real_to_complex
-            - :math:`N_s \times N_p` complex
+            - :math:`2N_s \times N_p` real
             - :math:`N_p \times N_p` real
             - :math:`2N_s \times 2N_s` real
     """
@@ -117,16 +122,18 @@ class Variational(State):
         model: Callable[[jax.Array], PsiArray],
         param_file: str | Path | BinaryIO | None = None,
         symm: Symmetry | None = None,
-        max_parallel: int | tuple[int, int] | tuple[int, int, int] | None = None,
+        max_parallel: int | tuple[int, int] | tuple[int, int, int] | None = 8192,
         use_ref: bool = True,
     ):
         r"""
         :param model:
-            Variational model. Should be an `equinox.Module <https://docs.kidger.site/equinox/api/module/module/#equinox.Module>`__.
+            Variational model. Should be an
+            `equinox.Module <https://docs.kidger.site/equinox/api/module/module/#equinox.Module>`__.
 
         :param param_file:
-            File for loading parameters which is saved by `~quantax.state.Variational.save`
-            or `equinox.tree_serialise_leaves <https://docs.kidger.site/equinox/api/serialisation/#equinox.tree_serialise_leaves>`__,
+            File for loading parameters which is saved by
+            `~quantax.state.Variational.save` or
+            `equinox.tree_serialise_leaves <https://docs.kidger.site/equinox/api/serialisation/#equinox.tree_serialise_leaves>`__,
             default to not loading parameters.
 
         :param symm: Symmetry of the network, default to `~quantax.symmetry.Identity`.
@@ -136,32 +143,25 @@ class Variational(State):
             :math:`\psi(s) = \sum_i \omega_i \, f(T_i s) / n_{symm}`
 
         :param max_parallel:
-            The maximum chunk size allowed per device.
+            The maximum chunk size allowed per device, default to 8192.
             Specifying a limited value is important for avoiding memory overflow.
             For many hamiltonians, this also helps to improve the efficiency
             by keeping a constant amount of forward pass and avoiding re-jitting.
+            With ``symm``, each configuration in the chunk is evaluated
+            ``symm.nsymm`` times, so a smaller value might be necessary.
 
             .. note::
 
-                The chunk is used differently by the three forward paths: the
-                direct forward pass ``state(s)`` pads a short batch up to the
-                chunk, the Metropolis samplers evaluate
-                ``min(nsamples // ndevices, chunk)`` configurations at a time, with
-                the ref chunk for states with local updates, and the local energy
-                rounds the connected configurations up to a multiple of the chunk.
-                When low precision like TF32 is used, psi evaluation might differ a lot
-                for different batches, which might violate strict variationality. The
-                batch size is not fixed without a chunk, which is warned in low
-                precision.
-                See the chunk size section in :doc:`sharp bits <../tutorials/sharp_bits>`.
+                In low precision like TF32, the wave function may depend on the batch
+                size, which might violate strict variationality.
 
             The allowed input formats are:
 
             - None:
-                No chunk size (default).
+                No chunk size.
 
             - int:
-                The same chunk size for all forward and backward passes.
+                The same chunk size for all forward and backward passes (default).
 
             - Tuple[int, int]:
                 (forward chunk, backward chunk)
@@ -173,9 +173,9 @@ class Variational(State):
                 it defaults to the forward chunk size.
 
         :param use_ref:
-            Whether `ref_forward` will be used when the model is a `~quantax.nn.RefModel`.
-            When the model is not a `~quantax.nn.RefModel`, this argument has no effect.
-            Default to ``True``.
+            Whether `ref_forward` will be used when the model is a
+            `~quantax.nn.RefModel`. When the model is not a `~quantax.nn.RefModel`, this
+            argument has no effect. Default to ``True``.
         """
         super().__init__(symm)
         if param_file is not None:
@@ -304,10 +304,11 @@ class Variational(State):
                     " the model."
                 )
 
+    # `mesh` of the two functions below is only given by the precompile skill, see
+    # .agents/skills/precompile/scripts/precompile.py
     def _init_forward(self, mesh: Mesh | None = None) -> None:
         if mesh is None:
             mesh = make_mesh()
-        dist_sharding = NamedSharding(mesh, get_distributed_P())
 
         def batch_forward(
             model: Callable[[jax.Array], PsiArray], s: jax.Array
@@ -317,46 +318,30 @@ class Variational(State):
             psi = self.symm.symmetrize(psi, s)
             return psi.astype(get_default_dtype())
 
+        vmap_forward = eqx.filter_vmap(batch_forward, in_axes=(None, 0))
+
         # shmap: GSPMD can't partition opaque custom-calls (Pallas kernels), so it
         # all-gathers their operands and reruns the full global batch on every
         # device. shard_map states the partition explicitly instead.
-        self._batch_forward = eqx.filter_jit(
-            shmap(
-                eqx.filter_vmap(batch_forward, in_axes=(None, 0)),
-                in_axes=(None, 0),
-                out_axes=0,
-                mesh=mesh,
-            )
+        self._batch_forward = shmap(
+            vmap_forward, in_axes=(None, 0), out_axes=0, mesh=mesh
         )
-        # device_put is layout-wise a no-op but pins the canonical sharding spec
-        # on the chunk slices, keeping the jitted forward's compilation-cache key
-        # mesh-shape-independent so that ahead-of-time compiled templates (see the
-        # precompile skill in .agents/skills) match it.
-        sharded_forward = lambda model, s: self._batch_forward(
-            model, jax.device_put(s, dist_sharding)
-        )
-
         # `__call__` path, which pads a batch shorter than the chunk unlike sampling.
-        # atleast_1chunk keeps the forward batch size a multiple of forward_chunk, so
+        # pad_last_chunk keeps the forward batch size a multiple of forward_chunk, so
         # matmuls are always lowered in the same way to avoid TF32 error and re-jit.
         self._direct_forward = chunk_map(
-            sharded_forward,
+            self._batch_forward,
             in_axes=(None, 0),
             chunk_size=self.forward_chunk,
-            atleast_1chunk=True,
+            pad_last_chunk=True,
             mesh=mesh,
         )
         # Sampling path (`fast_forward`, used by the Metropolis samplers). No
-        # atleast_1chunk on purpose: when device_batch < chunk_size, chunk_map calls f
+        # pad_last_chunk on purpose: when device_batch < chunk_size, chunk_map calls f
         # on the real batch without padding, so a forward_chunk larger than the
         # per-device sample count is free here.
         self._fulljit_forward = jit_chunk_vmap(
-            batch_forward,
-            in_axes=(None, 0),
-            out_axes=0,
-            chunk_size=self.forward_chunk,
-            shard_batch=True,
-            mesh=mesh,
+            batch_forward, in_axes=(None, 0), chunk_size=self.forward_chunk, mesh=mesh
         )
 
         def init_internal(model, s):
@@ -366,15 +351,9 @@ class Variational(State):
             psi = self.symm.symmetrize(psi, s)
             return psi.astype(get_default_dtype()), internal
 
-        init_internal = jit_chunk_vmap(
-            init_internal,
-            in_axes=(None, 0),
-            out_axes=0,
-            chunk_size=self.ref_chunk,
-            shard_batch=True,
-            mesh=mesh,
+        self._init_internal = jit_chunk_vmap(
+            init_internal, in_axes=(None, 0), chunk_size=self.ref_chunk, mesh=mesh
         )
-        self._init_internal = eqx.filter_jit(init_internal)
 
         def ref_forward(model, s, s_old, update_mode, internal, return_update):
             self._check_ref(update_mode)
@@ -394,15 +373,16 @@ class Variational(State):
         self._ref_forward = jit_chunk_vmap(
             ref_forward,
             in_axes=(None, 0, 0, None, 0, None),
-            out_axes=0,
             chunk_size=self.ref_chunk,
-            shard_batch=True,
             mesh=mesh,
         )
 
         def segment_ref_forward(model, s, s_old, update_mode, idx_segment, internal):
             self._check_ref(update_mode)
             s_symm = self.symm.get_symm_spins(s)
+            # s_old and internal are the shards of this device in shmap, so the global
+            # indices are converted to the ones in the shard
+            idx_segment = idx_segment % s_old.shape[0]
             s_old = s_old[idx_segment]
             s_old_symm = self.symm.get_symm_spins(s_old)
             internal = filter_tree_map(lambda x: x[idx_segment], internal)
@@ -413,13 +393,21 @@ class Variational(State):
             psi = self.symm.symmetrize(psi, s)
             return psi.astype(get_default_dtype())
 
-        self._batch_segment_ref_forward = eqx.filter_jit(
-            eqx.filter_vmap(segment_ref_forward, in_axes=(None, 0, None, None, 0, None))
+        in_axes = (None, 0, None, None, 0, None)
+        vmap_segment_ref_forward = eqx.filter_vmap(segment_ref_forward, in_axes=in_axes)
+        # s_old and internal are not vmapped but still sharded, otherwise the internal
+        # of all devices is replicated on every device
+        shard_axes = (None, 0, 0, None, 0, 0)
+        self._batch_segment_ref_forward = shmap(
+            vmap_segment_ref_forward, in_axes=shard_axes, out_axes=0, mesh=mesh
         )
+        # padded like the `__call__` path, so that a direct call with any number of
+        # configurations doesn't re-jit for the same `s_old` and `internal`
         self._segment_ref_forward = chunk_map(
             self._batch_segment_ref_forward,
-            in_axes=(None, 0, None, None, 0, None),
+            in_axes=in_axes,
             chunk_size=self.forward_chunk,
+            pad_last_chunk=True,
             mesh=mesh,
         )
 
@@ -537,8 +525,8 @@ class Variational(State):
         internal: PyTree,
     ) -> PsiArray:
         r"""
-        Compute the forward pass with segments given reference internal state of the model.
-        This method is usually used in the computation of local energy.
+        Compute the forward pass with segments given reference internal state of the
+        model. This method is usually used in the computation of local energy.
 
         :param s:
             Input states s with entries :math:`\pm 1`.
@@ -550,8 +538,9 @@ class Variational(State):
             The update modes required by the model.
 
         :param idx_segment:
-            The indices of the segment to be updated,
-            which is used to slice s_old and internal.
+            The indices of the reference of each input state in the whole batch of
+            ``s_old`` and ``internal``. The reference must be stored on the same device
+            as the input state, which is not checked.
 
         :param internal:
             The internal state of the model, which is initialized by
@@ -565,11 +554,9 @@ class Variational(State):
         )
 
     def _init_backward(self, mesh: Mesh | None = None) -> None:
-        """
-        Generate functions for computing 1/ψ dψ/dθ.
-        """
+        """Generate functions for computing 1/ψ dψ/dθ."""
 
-        def grad_fn(model: eqx.Module, s: jax.Array) -> jax.Array:
+        def grad_fn(model: eqx.Module, s: jax.Array, pad_nparams: int) -> jax.Array:
             s_symm = self.symm.get_symm_spins(s)
 
             def log_psi(model: Callable[[jax.Array], PsiArray]) -> jax.Array:
@@ -589,57 +576,69 @@ class Variational(State):
 
             if self.vs_type == VS_TYPE.real_or_holomorphic:
                 grad = jax.grad(out_fn, holomorphic=self.holomorphic)(params)
-                grad = tree_fully_flatten(grad)
-            elif self.vs_type == VS_TYPE.real_to_complex:
+                J = tree_fully_flatten(grad).astype(get_default_dtype())
+                return jnp.pad(J, (0, pad_nparams))
+
+            # the real and imaginary parts of the Jacobian, see VS_TYPE
+            if self.vs_type == VS_TYPE.real_to_complex:
                 grad_real = jax.grad(lambda p: out_fn(p).real)(params)
                 grad_imag = jax.grad(lambda p: out_fn(p).imag)(params)
-                grad = jax.lax.complex(
-                    tree_fully_flatten(grad_real), tree_fully_flatten(grad_imag)
-                )
-            else:  # non_holomorphic: stack derivatives w.r.t. Re(theta), Im(theta)
+                Jr = tree_fully_flatten(grad_real)
+                Ji = tree_fully_flatten(grad_imag)
+            else:  # non_holomorphic: derivatives w.r.t. Re(theta), then Im(theta)
                 params_real, params_imag = tree_split_cpl(params)
                 out_ri = lambda pr, pi: out_fn(tree_combine_cpl(pr, pi))
                 grad_real = jax.grad(lambda pr, pi: out_ri(pr, pi).real, argnums=(0, 1))
                 grad_imag = jax.grad(lambda pr, pi: out_ri(pr, pi).imag, argnums=(0, 1))
                 dr = grad_real(params_real, params_imag)
                 di = grad_imag(params_real, params_imag)
-                grad_wrt_real = jax.lax.complex(
-                    tree_fully_flatten(dr[0]), tree_fully_flatten(di[0])
-                )
-                grad_wrt_imag = jax.lax.complex(
-                    tree_fully_flatten(dr[1]), tree_fully_flatten(di[1])
-                )
-                grad = jnp.concatenate([grad_wrt_real, grad_wrt_imag])
+                Jr = jnp.concatenate([tree_fully_flatten(d) for d in dr])
+                Ji = jnp.concatenate([tree_fully_flatten(d) for d in di])
 
-            return grad.astype(get_default_dtype())
+            real_dtype = jnp.finfo(get_default_dtype()).dtype
+            J = jnp.stack([Jr, Ji]).astype(real_dtype)
+            return jnp.pad(J, ((0, 0), (0, pad_nparams)))
 
-        # shard_batch=True: the only chunk_map user that needs shard_map -- it keeps
-        # each device's per-sample conv weight-gradient local, so GSPMD does not
-        # all-gather the batch (which otherwise makes the Jacobian scale with nodes).
-        self._grad_vmap = jit_chunk_vmap(
-            grad_fn,
-            in_axes=(None, 0),
-            out_axes=0,
-            chunk_size=self.backward_chunk,
-            shard_batch=True,
-            mesh=mesh,
+        # The zero columns of `pad_nparams` are generated with the gradient of each sample,
+        # which unlike padding the whole matrix doesn't need a second one in memory.
+        #
+        # shard_map in jit_chunk_vmap keeps each device's per-sample conv weight-gradient
+        # local. With several symmetry images per sample, XLA cannot partition this
+        # grouped conv and all-gathers the batch, so the Jacobian would scale with nodes.
+        grad_chunked = jit_chunk_vmap(
+            grad_fn, in_axes=(None, 0, None), chunk_size=self.backward_chunk, mesh=mesh
         )
 
-    def jacobian(self, s: jax.Array) -> jax.Array:
+        def jacobian_fn(model: PyTree, s: jax.Array, pad_nparams: int = 0) -> jax.Array:
+            J = grad_chunked(model, s, pad_nparams)
+            return J.reshape(-1, J.shape[-1])
+
+        self._grad_vmap = eqx.filter_jit(jacobian_fn)
+
+    def jacobian(self, s: jax.Array, *, pad_nparams: int = 0) -> jax.Array:
         r"""
-        Compute the jacobian matrix :math:`\frac{1}{\psi} \frac{\partial \psi}{\partial \theta}`.
-        See `~quantax.state.VS_TYPE` for the definition of jacobian for different kinds
-        of networks.
+        Compute the jacobian matrix
+        :math:`\frac{1}{\psi} \frac{\partial \psi}{\partial \theta}`. See
+        `~quantax.state.VS_TYPE` for the definition of jacobian for different kinds of
+        networks.
 
         :param s:
             The input spin/fermion configurations with entries :math:`\pm 1`.
 
+        :param pad_nparams:
+            The number of zero columns appended to the jacobian matrix, default to 0.
+
         :return:
             A 2D jacobian matrix with the first dimension for different inputs and
             the second dimension for different parameters. The order of parameters are
-            the same as `~quantax.state.Variational.get_params_flatten`.
+            the same as `~quantax.state.Variational.get_params_flatten`, with the
+            derivatives w.r.t. the real parts of the parameters before the ones w.r.t.
+            the imaginary parts for non-holomorphic states. For non-holomorphic and
+            real-to-complex states, the matrix is real with twice as many rows as
+            inputs: rows ``2 i`` and ``2 i + 1`` are the real and imaginary parts of
+            the Jacobian of input ``i``.
         """
-        return self._grad_vmap(self.model, s)
+        return self._grad_vmap(self.model, s, pad_nparams)
 
     def partition(self, model: PyTree = None) -> tuple[PyTree, PyTree]:
         """
@@ -685,6 +684,18 @@ class Variational(State):
         params = to_replicated_array(params)
         return filter_tree_map(to_replicated_array, self._unravel_fn(params))
 
+    @eqx.filter_jit
+    def _update_model(self, model: PyTree, step: jax.Array) -> tuple[PyTree, jax.Array]:
+        # The model after the update, and whether the step is finite. ``model`` is an
+        # argument, so that new parameters don't trigger a recompilation.
+        finite = jnp.all(jnp.isfinite(step))
+        if not jnp.issubdtype(self.dtype, jnp.complexfloating):
+            step = step.real
+
+        step = -step.astype(self.dtype)
+        step = self.get_params_unflatten(step)
+        return apply_updates(model, step), finite
+
     def update(self, step: jax.Array) -> None:
         r"""
         Update the variational parameters of the state as
@@ -697,16 +708,12 @@ class Variational(State):
 
             The update direction is :math:`-\delta\theta` instead of :math:`\delta\theta`.
         """
-        if not jnp.all(jnp.isfinite(step)):
+        model, finite = self._update_model(self._model, step)
+        if not finite:
             if jax.process_index() == 0:
                 warn("Got invalid update step. The update is interrupted.")
             return
-        if not jnp.issubdtype(self.dtype, jnp.complexfloating):
-            step = step.real
-
-        step = -step.astype(self.dtype)
-        step = self.get_params_unflatten(step)
-        self._model = apply_updates(self._model, step)
+        self._model = model
 
     def save(self, file: str | Path | BinaryIO) -> None:
         """
@@ -718,20 +725,15 @@ class Variational(State):
 
     def to_netket_model(self) -> eqx.Module:
         r"""
-        Convert the state to an `equinox.Module <https://docs.kidger.site/equinox/api/module/module/#equinox.Module>`__
-        compatible with
-        `NetKet <https://www.netket.org/>`_. NetKet natively accepts ``equinox``
-        modules as the variational ansatz of an ``nk.vqs.MCState``, so the returned
-        module can be passed directly to NetKet to measure observables.
+        Convert the state to an
+        `equinox.Module <https://docs.kidger.site/equinox/api/module/module/#equinox.Module>`__
+        compatible with `NetKet <https://www.netket.org/>`_, which can be passed to
+        ``nk.vqs.MCState`` to measure observables.
 
         The module takes spin configurations with entries :math:`\pm 1` (NetKet's
-        convention for `netket.hilbert.Spin <https://netket.readthedocs.io/en/latest/api/_generated/hilbert/netket.hilbert.Spin.html>`__)
-        and returns :math:`\log\psi`.
-        Whatever the underlying quantax model outputs (``jax.Array`` or
-        `~quantax.utils.LogArray`), it is converted to :math:`\log\psi`. The output is
-        always complex so that sign-structured or complex wavefunctions are represented
-        correctly (see the *wavefunction overflow* section of the ``sharp_bits``
-        tutorial).
+        convention for
+        `netket.hilbert.Spin <https://netket.readthedocs.io/en/latest/api/_generated/hilbert/netket.hilbert.Spin.html>`__)
+        and returns the complex :math:`\log\psi`.
 
         .. warning::
 

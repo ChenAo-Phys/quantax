@@ -14,10 +14,12 @@ acting on one site, and accepts the site through a common ``*index`` convention:
 
   Out-of-range coordinates wrap around according to the boundary condition of each
   axis, and every wrap multiplies the operator strength by the boundary sign
-  (``+1`` for PBC, ``-1`` for APBC, ``0`` for OBC). For example, on an anti-periodic
-  chain ``create(-1)`` addresses the last site with a flipped sign. The number
-  operators and :math:`\sigma^z` are products :math:`c^† c`, so they carry no sign,
-  ``number(x + L)`` is ``number(x)``, and only vanish across an open boundary.
+  (``+1`` for PBC, ``-1`` for APBC). For example, on an anti-periodic chain
+  ``create(-1)`` addresses the last site with a flipped sign. The number operators
+  and :math:`\sigma^z` are products :math:`c^† c`, so they carry no sign, and
+  ``number(x + L)`` is ``number(x)``. A coordinate across an open boundary has no
+  image, and gives the zero operator without terms, ``Operator([])``, so that a sum
+  like ``create(x) @ annihilate(x + 1)`` over a chain only keeps the bonds inside it.
 """
 
 from __future__ import annotations
@@ -71,8 +73,12 @@ def _get_site_operator(
             sign.append(bc ** abs(x // l))
         idx = sites.index_from_xyz[tuple(xyz)].item()
         factor = np.prod(sign).item()
+        if factor == 0:
+            # no image across an open boundary: drop the term instead of keeping a
+            # zero strength, which would still be computed
+            return Operator([])
         if opstr in ("n", "z"):
-            # c^† c has no sign, and only vanishes across an open boundary
+            # c^† c has no sign
             factor = abs(factor)
         strength *= factor
     if is_fermion_down:

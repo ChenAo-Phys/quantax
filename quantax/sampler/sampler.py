@@ -23,7 +23,8 @@ class Sampler:
             The state used for computing the wave function and probability
 
         :param nsamples:
-            Number of samples generated per iteration
+            Number of samples generated per iteration.
+            It should be a multiple of the number of devices.
 
         :param reweight:
             The reweight factor n defining the sample probability :math:`|\psi|^n`,
@@ -79,7 +80,10 @@ class Sampler:
 
 
 class ExactSampler(Sampler):
-    """Generate samples directly from exact probability"""
+    """
+    Generate samples directly from exact probability. It only works in jobs with a single
+    process.
+    """
 
     def __init__(
         self,
@@ -93,7 +97,8 @@ class ExactSampler(Sampler):
             The state used for computing the wave function and probability
 
         :param nsamples:
-            Number of samples generated per iteration
+            Number of samples generated per iteration.
+            It should be a multiple of the number of devices.
 
         :param reweight:
             The reweight factor n defining the sample probability :math:`|\psi|^n`,
@@ -110,19 +115,15 @@ class ExactSampler(Sampler):
         r"""
         Generate new samples by computing the full wave function.
 
-        A representative :math:`s_0` of the symmetry basis is drawn with probability
-        :math:`P(s_0) \propto |\psi_G(s_0)|^n`, where
-        :math:`\psi_G(s_0) = \psi(s_0) \sqrt{|G s_0|}` is the amplitude of the
-        normalized symmetric basis state with :math:`|G s_0|` the size of the orbit of
-        :math:`s_0`, and :math:`\psi` is the wave function symmetrized by ``symm``.
-        A random symmetry operation then maps it to the sample :math:`s`.
-        The returned ``prob`` is the actual sampling probability
-        :math:`q_s = P(s_0) m_s / |G|`, with :math:`m_s = |G| / |G s_0|` the number of
-        operations mapping :math:`s_0` to :math:`s`, i.e.
-        :math:`q_s \propto |\psi(s)|^n |G s|^{n/2 - 1}`, which is :math:`|\psi(s)|^2`
-        for ``reweight=2``. The returned ``psi`` is the wave function of the samples
-        evaluated by the state itself, so that ``r`` also corrects the difference
-        from the symmetrized wave function if the state doesn't carry ``symm``.
+        The samples are drawn with the probability
+        :math:`q_s \propto |\psi(s_0)|^n |G s|^{n/2 - 1}`, which is returned as
+        ``prob``. Here :math:`s_0` is the representative of :math:`s` in the basis of
+        ``symm``, and :math:`|G s|` is the number of distinct configurations
+        symmetric to :math:`s`. For ``reweight=2``, :math:`q_s \propto |\psi(s_0)|^2`.
+
+        The returned ``psi`` is the wave function :math:`\psi(s)` evaluated by the
+        state, so that ``r`` also corrects the difference between
+        :math:`|\psi(s)|` and :math:`|\psi(s_0)|` if the state doesn't carry ``symm``.
         """
         state = self._state.todense(self._symm)
         # The normalization is only applied to the sampling probability, where
@@ -132,6 +133,8 @@ class ExactSampler(Sampler):
         psi_dense = jnp.asarray(state.normalize().psi)
         # promote psi below single precision to float32 before computing prob
         psi_dense = psi_dense.astype(jnp.promote_types(psi_dense.dtype, jnp.float32))
+        # psi_dense of a representative s_0 is psi(s_0) * sqrt(|G s_0|), with |G s_0|
+        # the size of its orbit
         prob = jnp.abs(psi_dense) ** self._reweight
         basis = self._symm.basis
         nonzero = prob > 0.0
@@ -175,7 +178,8 @@ class RandomSampler(Sampler):
             The state used for computing the wave function and probability
 
         :param nsamples:
-            Number of samples generated per iteration
+            Number of samples generated per iteration.
+            It should be a multiple of the number of devices.
         """
         super().__init__(state, nsamples, reweight=0.0)
 

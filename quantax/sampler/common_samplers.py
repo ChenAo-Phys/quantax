@@ -12,22 +12,20 @@ from ..global_defs import PARTICLE_TYPE, get_sites
 
 
 def _sample_keys(key: Key, nsamples: int) -> jax.Array:
-    """
-    One independent key per sample, derived by folding the sample index into ``key``.
-    Unlike splitting ``key`` into a batch and slicing it, this keeps the keys aligned
-    with the sharded sample axis, so that proposals written per sample and vmapped
-    over the batch need no cross-device communication.
-    """
+    """One independent key per sample."""
+    # folded in instead of split, so that the keys are distributed like the samples
+    # and the proposals vmapped over them need no communication between devices
     return jax.vmap(jr.fold_in, in_axes=(None, 0))(key, jnp.arange(nsamples))
 
 
 class LocalFlip(Metropolis):
     """
-    Generate Monte Carlo samples by locally flipping spins. This sampler is suitable for
+    Generate Monte Carlo samples by locally flipping spins. This sampler is only for
     spin systems with unconserved spin-up and spin-down numbers.
     """
 
     _n_candidates = 1  # a flip always changes the spins
+    _conserves_sz = False
 
     @property
     def particle_type(self) -> tuple[PARTICLE_TYPE, ...]:
@@ -124,8 +122,7 @@ class SpinExchange(Metropolis):
 
         :param nsamples:
             Number of samples generated per iteration.
-            It should be a multiple of the total number of machines to allow samples
-            to be equally distributed on different machines.
+            It should be a multiple of the number of devices.
 
         :param reweight:
             The reweight factor n defining the sample probability :math:`|\psi|^n`,
@@ -208,8 +205,7 @@ class ParticleHop(Metropolis):
 
         :param nsamples:
             Number of samples generated per iteration.
-            It should be a multiple of the total number of machines to allow samples
-            to be equally distributed on different machines.
+            It should be a multiple of the number of devices.
 
         :param reweight:
             The reweight factor n defining the sample probability :math:`|\psi|^n`,
@@ -279,8 +275,7 @@ class ParticleHopUp(ParticleHop):
     sites. This sampler only works when the system has fixed numbers of spin-up
     and spin-down fermions.
 
-    Compared to `ParticleHop`, the update mode tells the state that only spin-up
-    modes are changed, which allows more efficient low-rank updates in models
+    Compared to `ParticleHop`, it allows more efficient local updates in models
     treating the two spin sectors separately (e.g. `~quantax.model.BCS`).
     As this sampler never moves spin-down fermions, it should be combined with
     other samplers, e.g. `ParticleHopDn` in a `~quantax.sampler.MixSampler`.
@@ -303,8 +298,7 @@ class ParticleHopDn(ParticleHop):
     sites. This sampler only works when the system has fixed numbers of spin-up
     and spin-down fermions.
 
-    Compared to `ParticleHop`, the update mode tells the state that only spin-down
-    modes are changed, which allows more efficient low-rank updates in models
+    Compared to `ParticleHop`, it allows more efficient local updates in models
     treating the two spin sectors separately (e.g. `~quantax.model.BCS`).
     As this sampler never moves spin-up fermions, it should be combined with
     other samplers, e.g. `ParticleHopUp` in a `~quantax.sampler.MixSampler`.
@@ -349,8 +343,7 @@ class SiteExchange(Metropolis):
 
         :param nsamples:
             Number of samples generated per iteration.
-            It should be a multiple of the total number of machines to allow samples
-            to be equally distributed on different machines.
+            It should be a multiple of the number of devices.
 
         :param reweight:
             The reweight factor n defining the sample probability :math:`|\psi|^n`,
@@ -412,8 +405,12 @@ class SiteFlip(Metropolis):
 
     .. warning::
 
-        This sampler conserves the number of fermions on each site.
+        This sampler conserves the number of fermions on each site, but not the
+        numbers of spin-up and spin-down fermions, which can't be fixed by
+        ``Nparticles``.
     """
+
+    _conserves_sz = False
 
     @property
     def particle_type(self) -> tuple[PARTICLE_TYPE, ...]:

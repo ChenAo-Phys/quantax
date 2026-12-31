@@ -3,4 +3,9 @@
 
 .. currentmodule:: quantax.optimizer
 
-.. autofunction:: lsmr
+.. autoclass:: lsmr()
+   :show-inheritance:
+   :members:
+   :inherited-members:
+
+   .. automethod:: __init__

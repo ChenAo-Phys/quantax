@@ -10,7 +10,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 import pytest
-from quantax.sites import Chain
+from quantax.sites import Chain, Lattice
 from quantax.global_defs import PARTICLE_TYPE
 from quantax.model import (
     GeneralDet,
@@ -65,7 +65,9 @@ def _translate_amplitudes(lattice, shift, occs, psi):
     return out
 
 
-@pytest.mark.parametrize("model_cls", [GeneralPf, BCS])
+@pytest.mark.parametrize(
+    "model_cls", [GeneralPf, BCS, GeneralDet, RestrictedDet, UnrestrictedDet]
+)
 def test_sublattice_state_is_translation_invariant(x64, model_cls):
     # Brute force on all 36 configurations of 2 + 2 fermions on 4 sites: the
     # mean-field state with a two-site sublattice is invariant under the translation
@@ -89,6 +91,44 @@ def test_sublattice_state_is_translation_invariant(x64, model_cls):
     np.testing.assert_allclose(T2, psi, rtol=0, atol=1e-12 * scale)
     T1 = _translate_amplitudes(lattice, 1, occs, psi)
     assert np.abs(T1 - psi).max() > 1e-3 * scale
+
+
+@pytest.mark.parametrize(
+    "model_cls, sublattice, eigval",
+    [
+        (GeneralDet, 2, 1),
+        (RestrictedDet, 2, 1),
+        (UnrestrictedDet, 2, 1),
+        (GeneralPf, 2, 1),
+        (BCS, 2, 1),
+        # The translation by one site permutes the 4 partons in one odd cycle. In a
+        # determinant, the same permutation of the orbitals cancels its sign.
+        (GeneralDet, 1, 1),
+        (GeneralPf, 1, -1),
+        (BCS, 1, -1),
+    ],
+)
+def test_sublattice_translation_eigenvalue_for_spins(
+    x64, model_cls, sublattice, eigval
+):
+    # psi(T s) = eigval * psi(s) on the configurations of 4 spins. Only GeneralDet and
+    # GeneralPf work without Sz conservation.
+    L = 4
+    use_dtype(jnp.float64)
+    if model_cls in (GeneralDet, GeneralPf):
+        Chain(L)
+        spins = np.concatenate([_sector_configs(L, Nup) for Nup in range(L + 1)])
+    else:
+        Chain(L, Nparticles=(2, 2))
+        spins = _sector_configs(L, 2)
+    model = model_cls(sublattice=(sublattice,), dtype=jnp.float64)
+    translated = np.roll(spins, sublattice, axis=1)
+    psi, psi_T = np.split(
+        _amplitudes(model, jnp.asarray(np.concatenate([spins, translated]))), 2
+    )
+    scale = np.abs(psi).max()
+    assert scale > 1e-6
+    np.testing.assert_allclose(psi_T, eigval * psi, rtol=0, atol=1e-12 * scale)
 
 
 def _amplitudes(model, spins):
@@ -177,13 +217,10 @@ def test_bcs_matches_block_generalpf(x64):
 
 @pytest.mark.parametrize("model_cls", [GeneralDet, GeneralPf])
 def test_spin_amplitude_is_site_ordered_projection(model_cls, x64):
-    r"""
-    On a spin lattice, the mean-field amplitudes with the reordering sign of the
-    spin-up partons are the Gutzwiller projection with one parton per site created
-    in site order, times the single-site gauge sign
-    :math:`(-1)^{\sum_{i \in \uparrow} i}`. So they span the projected mean-field
-    states also without :math:`S^z` conservation, which an :math:`S^z`-dependent
-    sign (e.g. dropping the reordering sign for spins) would break.
+    """
+    On a spin lattice, the mean-field amplitudes are the Gutzwiller projection with one
+    parton per site created in site order, in which the spin operators have no fermion
+    signs. The QuSpin ordering is the reverse, with the sign +1 for 4 partons.
     """
     use_dtype(jnp.float64)
     L = 4
@@ -203,6 +240,30 @@ def test_spin_amplitude_is_site_ordered_projection(model_cls, x64):
     expected = []
     for s in spins:
         rows = [i if s[i] > 0 else L + i for i in range(L)]
-        expected.append((-1) ** np.sum(np.flatnonzero(s > 0)) * amplitude(rows))
+        expected.append(amplitude(rows))
     psi = _amplitudes(model, jnp.asarray(spins))
     np.testing.assert_allclose(psi, expected, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("model_cls", [RestrictedDet, BCS])
+def test_projected_singlet_is_spin_singlet(model_cls, x64):
+    # Doubly occupied orbitals and a symmetric pairing are spin singlets, and so are
+    # their Gutzwiller projections: S^+ |psi> = 0, i.e. for each of the 4 configurations
+    # with 3 up spins, the amplitudes with one of them flipped down sum to zero. The
+    # two sites per cell distinguish the site order from other channel-last orders.
+    use_dtype(jnp.float64)
+    Lattice((2,), [[1.0]], [[0.0], [0.3]], Nparticles=(2, 2))
+    rng = np.random.default_rng(4)
+    if model_cls is RestrictedDet:
+        model = RestrictedDet(U=jnp.asarray(rng.standard_normal((4, 2))))
+    else:
+        F = rng.standard_normal((4, 4))
+        model = BCS(F=jnp.asarray(F + F.T))
+    spins = _sector_configs(4, 2)
+    psi = dict(zip(map(tuple, spins), _amplitudes(model, jnp.asarray(spins))))
+    scale = max(map(abs, psi.values()))
+    assert scale > 1e-6
+    for s in _sector_configs(4, 3):
+        flipped = s - 2 * np.eye(4)[s > 0]
+        total = sum(psi[tuple(x)] for x in flipped)
+        np.testing.assert_allclose(total, 0, atol=1e-12 * scale)
