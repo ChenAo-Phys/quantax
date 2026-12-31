@@ -232,7 +232,8 @@ if NSAMPLES % mesh.size != 0:
 # over its columns for a solver of type minnorm, and for one of type auto (the default
 # `auto_shift_eig`) if it has fewer rows than columns. `StochasticQNGD.get_Obar` then
 # appends zero columns up to a multiple of the device count. For an iterative solver
-# it appends them up to a multiple of 1024, if there are more than 2^15 columns.
+# it appends them up to a multiple of 1024 per device if there are more than 2^15
+# columns per device, and otherwise of 1024 if there are more than 2^15.
 VS_TYPE = qtx.state.VS_TYPE
 SOLVER_TYPE = qtx.optimizer.SOLVER_TYPE
 nrows = NSAMPLES * (1 if state.vs_type == VS_TYPE.real_or_holomorphic else 2)
@@ -243,6 +244,8 @@ by_columns = stype == SOLVER_TYPE.minnorm or (
 )
 if by_columns:
     pad_nparams = -ncols % mesh.size
+elif stype == SOLVER_TYPE.iterative and ncols > 2**15 * mesh.size:
+    pad_nparams = -ncols % (1024 * mesh.size)
 elif stype == SOLVER_TYPE.iterative and ncols > 2**15:
     pad_nparams = -ncols % 1024
 else:

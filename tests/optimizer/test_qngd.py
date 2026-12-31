@@ -143,9 +143,16 @@ def test_get_obar_pads_columns_for_the_solver(cls, x64, monkeypatch):
             spins = to_distributed_array(jnp.ones((n, state.Nmodes), jnp.int8))
             assert opt.get_Obar(spins).shape == (2 * n, ncols(state) + npad)
 
-    # for the iterative solvers, up to a multiple of 1024 for more than 2^15 columns
+    # for the iterative solvers, up to a multiple of 1024 for more than 2^15 columns, and
+    # of 1024 per device for more than 2^15 per device
     opt = cls(state, H, solver=lsmr())
-    for columns, npad in [(2**15 - 5, 0), (2**15 + 5, 1019), (2**16, 0)]:
+    for columns, npad in [
+        (2**15 - 5, 0),
+        (2**15 + 5, 1019),
+        (2**16, 0),
+        (2**15 * NDEV + 5, 1024 * NDEV - 5),
+        (2**16 * NDEV, 0),
+    ]:
         monkeypatch.setattr(opt, "_ncols", columns)
         assert opt._pad_nparams(few) == opt._pad_nparams(many) == npad
 
