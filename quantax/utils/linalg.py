@@ -169,6 +169,12 @@ def _product(A: jax.Array, B: jax.Array, adjoint: bool) -> jax.Array:
         if jnp.iscomplexobj(A):
             # A^† B as the conjugate of A^T conj(B): XLA would hold a conjugated copy of A
             return jnp.matmul(A, B.conj(), precision="highest").conj()
+    if jnp.iscomplexobj(B):
+        # Keeps a slice of B apart from the product. Otherwise XLA merges them on a GPU
+        # and doesn't autotune the product, which is up to 1.5x slower on an A100. Real
+        # products don't need it with the Triton GEMMs of XLA, on by default, which read
+        # the slice in place. There are no complex ones.
+        B = jax.lax.optimization_barrier(B)
     return jnp.matmul(A, B, precision="highest")
 
 

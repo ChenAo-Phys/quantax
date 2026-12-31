@@ -238,6 +238,18 @@ def test_matmul_by_chunks_in_a_loop_holds_no_copy(columns, monkeypatch):
     assert memory.temp_size_in_bytes < 0.2 * 4 * n * m
 
 
+def test_matmul_keeps_a_complex_slice_apart():
+    # XLA would merge the slice of B with the product on a GPU, which it then doesn't
+    # autotune. Real products read the slice in place.
+    for dtype, barrier in [(jnp.complex64, True), (jnp.float32, False)]:
+        A = jnp.ones((64, 1024), jnp.float32)
+        B = jnp.ones((1088, 8), dtype)
+        lowered = jax.jit(lambda A, B: matmul(A, B[:1024])).lower(A.astype(dtype), B)
+        assert ("optimization_barrier" in lowered.as_text()) == barrier
+        if barrier and jax.default_backend() != "cpu":
+            assert "dynamic_slice_fusion" not in lowered.compile().as_text()
+
+
 @pytest.mark.parametrize("is_complex", [False, True])
 def test_matmul_in_higher_precision_by_chunks(is_complex, x64, monkeypatch):
     # The double-precision products A B and A^† B of a single-precision A, converted
